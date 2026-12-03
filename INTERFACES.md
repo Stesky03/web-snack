@@ -1,6 +1,6 @@
 # Component interfaces
 
-The data structures passed between components, what the producer guarantees and what the consumer must do. The data structures exist in `src/`. The only working logic is the `Allow` / `Disallow` matching (see `LINK_GENERATOR.md`); of the functions shown here, all are written except where a section says otherwise. The Link-Generator does not send links yet.
+The data structures passed between components, what the producer guarantees and what the consumer must do. Sections say where something is not written yet. The Analyzer and running several workers do not exist.
 
 Items marked **(proposed)** are not confirmed. Names and signatures are the intended shape.
 
@@ -15,8 +15,11 @@ Items marked **(proposed)** are not confirmed. Names and signatures are the inte
 ```rust
 struct Parameters {
     user_agent: String,
+    downloads: usize,             // downloads at once; the queue holds 10 times as many
+    max_pending_per_domain: usize, // URLs of one domain queued or being downloaded
     default_delay_ms: u64,
     unavailable_delay_ms: u64, // wait after robots.txt is unavailable
+    robots_max_age_ms: u64,    // then robots.txt is requested again
     max_robots_tries: u32,     // then the host is dropped for this run
     timeout_ms: u64,
     max_body_bytes: u64,
@@ -27,7 +30,7 @@ struct Parameters {
 fn load(path: &str) -> Result<Parameters, Box<dyn Error>>
 ```
 
-- **`parameters.rs` guarantees:** every field is present and none is unknown. `user_agent` is not empty, the timeout, body limit and `max_robots_tries` are not 0, and `aging` is not negative. Otherwise loading fails at startup.
+- **`parameters.rs` guarantees:** every field is present and none is unknown. `user_agent` is not empty, `downloads`, `max_pending_per_domain`, the timeout, body limit, `max_robots_tries` and `robots_max_age_ms` are not 0, and `aging` is not negative. Otherwise loading fails at startup.
 
 ### Seeds (`seed_urls.rs`)
 
@@ -37,12 +40,12 @@ fn load(path: &str) -> Result<Parameters, Box<dyn Error>>
 ### Blacklist
 
 ```rust
-fn load_blacklist(path: &str) -> Result<Vec<String>, Box<dyn Error>>
+fn load_list(path: &str) -> Result<Vec<String>, Box<dyn Error>>
 ```
 
 - **`blacklist.json`:** a list of lowercase domain names.
 - **Link-Generator:** drops links to these domains and their subdomains.
-- **Seeds are not checked yet.**
+- **`tracking.json`:** query parameters the Link-Generator removes; a final `*` matches any ending.
 
 ## 2. Seeds and Link-Generator → Scheduler
 
@@ -50,8 +53,9 @@ fn load_blacklist(path: &str) -> Result<Vec<String>, Box<dyn Error>>
 fn add(&mut self, url: Url)
 ```
 
-- **Link-Generator guarantees:** the URL is parsed, uses `http` or `https`, has no fragment and no tracking parameters, belongs to this worker's domains, and is not already pending or finished.
-- **Seeds** are only checked as described in section 1.
+- **Link-Generator guarantees:** the URL is clean and not already pending. It is either a robots.txt address that must be requested, or a waiting page permitted by the current robots.txt (see `LINK_GENERATOR.md`). Choosing only this worker's domains is not written yet.
+- **Scheduler guarantees:** it calls `done(url)` when the request of a URL has ended, or `give_up(url)` if the host is dead.
+- **Seeds** are saved through `record` like any link, so they are cleaned and filtered, and reach the Scheduler in a batch.
 - **Scheduler requires:** the above. It computes the score itself (see `SCORE.md`); the caller passes none.
 
 ## 3. Scheduler → request
@@ -62,7 +66,7 @@ fn client(parameters: &Parameters) -> reqwest::Result<Client>
 async fn fetch(client: &Client, url: Url, kind: Kind, max_body_bytes: u64) -> Outcome
 ```
 
-- **Scheduler guarantees:** the domain is ready according to Last-Request. For `Kind::Page`, robots.txt of the subdomain has been fetched and the subdomain is not banned. For a new subdomain the Scheduler first requests robots.txt as a normal request; the page URL waits in the heap.
+- **Scheduler guarantees:** at most `downloads` requests run at once, and one per domain. The domain is ready according to Last-Request. For `Kind::Page`, robots.txt of the subdomain has been fetched and the subdomain is not banned. For a new subdomain the Scheduler first requests robots.txt as a normal request; the page URL waits in the heap.
 - **request requires:** an `http` or `https` URL, and a client built from the parameters (User-Agent, timeout, redirect limit).
 
 ## 4. request → Scheduler
@@ -160,9 +164,13 @@ fn add_links(&mut self, links: &[Url]) -> Result<()>
 fn add_page(&mut self, url: &Url, path: &str) -> Result<()>
 fn add_failure(&mut self, url: &Url, result: &str, first: Duration, max: u32) -> Result<()>
 fn longest_delay(&self, name: &str) -> Result<Option<Duration>>
-
-fn domain_name(host: &str) -> &str   // "blog.a.co.uk" gives "a.co.uk"
-fn hash(name: &str) -> u64           // worker `hash % N` owns the domain
+fn hosts_needing_robots(&self, now, fresh_after, visit: FnMut(host, pending, page) -> Result<bool>) -> Result<()>
+fn hosts_with_pages(&self, now, fresh_after, visit: FnMut(host, pending) -> Result<bool>) -> Result<()>
+fn waiting_pages(&self, host: &str, now, visit: FnMut(Url) -> bool) -> Result<()>
+fn drop_pages(&mut self, urls: &[Url]) -> Result<()>
+fn add_pending(&mut self, urls: &[Url]) -> Result<()>
+fn remove_pending(&mut self, url: &Url) -> Result<()>
+fn reset_pending(&mut self) -> Result<()>
 ```
 
 `main` calls `create` once, before any worker starts. Then each worker opens its own `Database` on the same file.
@@ -180,11 +188,14 @@ fn hash(name: &str) -> u64           // worker `hash % N` owns the domain
 - `insert` saves the download time and sets `banned` when the value is `Banned`.
 - `add_links` keeps known links unchanged. A link without a host is dropped.
 - `add_page` records a success and clears earlier failures. The caller must save the file first.
-- `add_failure` counts the failure and sets the time of the next try: the wait starts at `first` and doubles each time. From failure `max` on there is no next try. Nothing reads that time yet.
+- `hosts_needing_robots`, `hosts_with_pages`, `waiting_pages`, `drop_pages`, `add_pending` and `remove_pending` serve the Link-Generator. A `visit` function returns false to stop reading.
+- `reset_pending` is called by `main` once, when a crawl starts.
+- `synchronous` is `NORMAL`: a power cut may lose the last writes but never corrupts the database.
+- `add_failure` counts the failure and sets the time of the next try: the wait starts at `first` and doubles each time. From failure `max` on there is no next try. 
 - `longest_delay` is the longest `Crawl-delay` among the subdomains of a domain.
 - Workers writing at the same moment wait for each other, up to 30 seconds. After that the call returns an error.
 
-robots.txt is saved with the time of its download. The Link-Generator selects it again once it has expired.
+robots.txt is saved with the time of its download. The Link-Generator selects it again once it is older than `robots_max_age_ms`.
 
 ## 6b. Scheduler → Files (`files.rs`)
 
@@ -193,10 +204,21 @@ fn save(&self, url: &Url, content: &Content) -> io::Result<PathBuf>
 fn load(&self, path: &Path) -> io::Result<Content>
 ```
 
-- **Name:** `files/<domain>/<hash of the full URL>.html.zst`. The text is compressed with zstd.
+- **Name:** `files/<domain>/<hash of the full URL>.html`. The text is stored uncompressed.
 - **`save` guarantees:** when it returns, the whole page is in its file and the path (without `files/`) is returned. Saving a URL again replaces its file. If the program crashes, the file is old or new, never half written. A power cut is not covered.
 - **`load` guarantees:** the same text that was saved.
 - **The caller must:** record the path with `add_page` only after `save` succeeds. An error, such as a full disk, stops the run.
+
+## 6c. Scheduler → Parser → Domain (`parser.rs`)
+
+```rust
+fn parse(content: &Content, url: &Url) -> Links // Vec<Url>
+```
+
+- **The caller must:** pass the address the page was downloaded from. The Scheduler calls it inside `spawn_blocking`.
+- **`parse` guarantees:** full addresses from `<a href>`, in page order, each once. `<base href>` is respected. Invalid addresses are skipped. Broken HTML is not an error.
+- **`parse` does not filter:** the list may hold fragments, `mailto:` links and any site. That is the Link-Generator's work.
+- **Scheduler guarantees:** it saves the file, then the links (`add_links`), then the page row (`add_page`). A page marked as done always has its links saved.
 
 ## 6a. Domain → Link-Generator: `Allow` and `Disallow`
 
@@ -240,13 +262,14 @@ Defined in `src/tables.sql`, in standard SQL. `create` makes them if the databas
 
 | Table | One row per | Columns |
 |---|---|---|
-| `domains` | site | `hash`, `name`, and the totals `responses`, `errors`, `total_elapsed_ms`, `total_bytes` |
+| `domains` | site | `hash`, `name`, `pending`, and the totals `responses`, `errors`, `total_elapsed_ms`, `total_bytes` |
 | `subdomains` | subdomain | `host`, `domain_hash`, `robots`, `raw`, `delay_ms`, `robots_fetched_at`, `banned` |
 | `rules` | `Allow` or `Disallow` entry | `host`, `allow`, `pattern` |
 | `pages` | address | `url`, `host`, `result`, `path`, `failures`, `next_try_at`, `simhash` |
 
 - A rule repeated in a robots.txt is stored once.
 - `result` is written `"result"` in SQL, because it is a reserved word.
+- `result` is `ok`, `request_failure`, `network_error` or `dropped` (refused by the filters).
 - An empty `result` means the address was found but not downloaded yet. Adding such a row is how a link reaches another worker.
 - `robots` is `found`, `allow_all`, `disallow_all`, `unavailable` or `banned`.
 - Times are milliseconds since 1970.
@@ -263,7 +286,7 @@ Defined in `src/tables.sql`, in standard SQL. `create` makes them if the databas
 | `Score` | `scheduler.rs` | all the score terms; only the waiting time is used so far |
 | `ScoredUrl` | `scheduler.rs` | a URL, its priority and its arrival number; the highest priority comes out first, then the oldest |
 | `Scheduler` | `scheduler.rs` | parameters, database, the heap of `ScoredUrl`, Last-Request |
-| `LinkGenerator` | `link_generator.rs` | `pending`: URLs queued or being fetched; `blacklist` |
+| `LinkGenerator` | `link_generator.rs` | `pending`: URLs queued or being fetched; blacklist, tracking parameters, robots.txt maximum age |
 | `Links` | `links.rs` | the full addresses found in one page |
 | `SynthData` | `synth_data.rs` | the SimHash of one page |
 
@@ -271,7 +294,6 @@ Defined in `src/tables.sql`, in standard SQL. `create` makes them if the databas
 
 ## Not designed yet
 
-- `content` → Parser, Analyzer.
-- `links[]` and `synth. data` → Pages / P. tables.
-- Database → Link-Generator, including the pending set and retries.
+- `content` → Analyzer.
+- `synth. data` → Pages / P. tables.
 - The table for the daily download counter and the stop signal.

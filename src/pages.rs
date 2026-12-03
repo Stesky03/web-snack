@@ -11,7 +11,7 @@ pub struct Page {
 
 #[derive(Debug, Clone)]
 pub enum PageResult {
-    /// `path` is the compressed file, written before this row.
+    /// `path` is the page's file, written before this row.
     Ok { path: PathBuf, synth_data: SynthData },
     RequestFailure,
     NetworkError,

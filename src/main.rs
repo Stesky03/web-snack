@@ -7,6 +7,7 @@ mod links;
 mod metadata;
 mod pages;
 mod parameters;
+mod parser;
 mod request;
 mod robots;
 mod scheduler;
@@ -22,14 +23,18 @@ const FILES: &str = "files";
 async fn main() -> Result<(), Box<dyn Error>> {
     let parameters = parameters::load("parameters.json")?;
     let seeds = seed_urls::load("seeds.txt")?;
+    let links = link_generator::LinkGenerator::new(
+        parameters::load_list("blacklist.json")?,
+        parameters::load_list("tracking.json")?,
+        &parameters,
+    );
 
     domain::Database::create(DATABASE)?;
     let mut database = domain::Database::open(DATABASE)?;
-    database.add_links(&seeds)?;
+    database.reset_pending()?;
+    let files = files::Files::new(FILES);
 
-    let mut scheduler = scheduler::Scheduler::new(parameters, database, files::Files::new(FILES))?;
-    for url in seeds {
-        scheduler.add(url);
-    }
+    let mut scheduler = scheduler::Scheduler::new(parameters, database, files, links)?;
+    scheduler.add_seeds(&seeds)?;
     scheduler.run().await
 }

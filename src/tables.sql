@@ -3,13 +3,15 @@
 -- Times are milliseconds; dates are milliseconds since 1970.
 
 -- One row per site.
+-- "pending" counts the addresses taken by the Link-Generator and not yet done.
 CREATE TABLE domains (
     hash BIGINT NOT NULL PRIMARY KEY,
     name VARCHAR(255) NOT NULL,
     responses BIGINT DEFAULT 0 NOT NULL,
     errors BIGINT DEFAULT 0 NOT NULL,
     total_elapsed_ms BIGINT DEFAULT 0 NOT NULL,
-    total_bytes BIGINT DEFAULT 0 NOT NULL
+    total_bytes BIGINT DEFAULT 0 NOT NULL,
+    pending INTEGER DEFAULT 0 NOT NULL
 );
 
 -- One row per subdomain. "robots" is empty until robots.txt is fetched.

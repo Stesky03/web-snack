@@ -1,4 +1,4 @@
-//! Pages on disk, compressed: `<root>/<domain>/<hash of the URL>.html.zst`.
+//! Pages on disk: `<root>/<domain>/<hash of the URL>.html`.
 
 use std::{
     fs, io,
@@ -11,8 +11,6 @@ use crate::{
     content::Content,
     domain::{domain_name, hash},
 };
-
-const COMPRESSION_LEVEL: i32 = 3;
 
 pub struct Files {
     root: PathBuf,
@@ -27,22 +25,20 @@ impl Files {
     pub fn save(&self, url: &Url, content: &Content) -> io::Result<PathBuf> {
         // Without the dots a host like ".." cannot leave the root.
         let domain = domain_name(url.host_str().unwrap_or_default()).trim_matches('.');
-        let path = Path::new(domain).join(format!("{:016x}.html.zst", hash(url.as_str())));
+        let path = Path::new(domain).join(format!("{:016x}.html", hash(url.as_str())));
 
-        let data = zstd::encode_all(content.html.as_bytes(), COMPRESSION_LEVEL)?;
         fs::create_dir_all(self.root.join(domain))?;
         // A crash leaves the old copy or the new one, never half of it.
         let target = self.root.join(&path);
         let unfinished = target.with_extension("tmp");
-        fs::write(&unfinished, data)?;
+        fs::write(&unfinished, &content.html)?;
         fs::rename(unfinished, target)?;
         Ok(path)
     }
 
     /// Reads back the text of a saved page.
     pub fn load(&self, path: &Path) -> io::Result<Content> {
-        let data = zstd::decode_all(fs::File::open(self.root.join(path))?)?;
-        let html = String::from_utf8(data).map_err(io::Error::other)?;
+        let html = fs::read_to_string(self.root.join(path))?;
         Ok(Content { html })
     }
 }
@@ -78,9 +74,9 @@ pub mod tests {
         let url = Url::parse("https://blog.a.co.uk/x?y=1").unwrap();
         let text = "<p>perché</p>".repeat(1000);
         let path = files.save(&url, &page(&text)).unwrap();
-        assert!(path.starts_with("a.co.uk") && path.to_str().unwrap().ends_with(".html.zst"));
+        assert!(path.starts_with("a.co.uk") && path.to_str().unwrap().ends_with(".html"));
         assert_eq!(files.load(&path).unwrap().html, text);
-        assert!(fs::metadata(folder.0.join(&path)).unwrap().len() < 1000);
+        assert_eq!(fs::read_to_string(folder.0.join(&path)).unwrap(), text);
 
         // Saving again replaces it and leaves nothing else behind.
         assert_eq!(files.save(&url, &page("new")).unwrap(), path);

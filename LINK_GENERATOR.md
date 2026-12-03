@@ -4,61 +4,84 @@ File: `src/link_generator.rs`. One instance per worker thread.
 
 ## Status
 
-| Part | State |
-|---|---|
-| `Allow` / `Disallow` matching | implemented and unit-tested |
-| Blacklist check | implemented and unit-tested |
-| Everything else in this document | designed, not implemented |
+Implemented and unit-tested: cleaning, saving, filtering, batches, `Allow` entries, retries, robots.txt expiry and the blacklist.
 
-Nothing calls the matching functions yet, so the compiler reports them as unused.
+Not implemented: choosing only the domains of one worker (there is one worker so far).
 
 ## Role
 
-The Link-Generator decides which URLs reach the Scheduler. All link filtering lives here.
+All link filtering lives here. The Link-Generator cleans every link before it is saved, and decides which saved URLs reach the Scheduler.
 
 ```
-database ──> Link-Generator ──add(url)──> Scheduler
-   ^                                          │
-   └── links, robots.txt, outcomes <── request / Parser
+Parser, redirects, Allow, seeds ──record──> database ──next_batch──> Scheduler
+                                                                       │
+                                                    done(url) <────────┘
 ```
 
-It works only on the domains its worker owns: `hash(domain) % N == i`, where "domain" is the registrable domain. Links found by any worker reach it through the database, which is the only connection between threads.
+The Scheduler owns it and calls it on the same thread, passing its database.
 
-## Inputs, all read from the database
+## Interface
 
-- Links found in pages.
-- `Allow` and `Disallow` entries of each subdomain's robots.txt.
-- The download time of each stored robots.txt.
-- The `banned` flag of each subdomain.
-- URLs already finished.
+```rust
+fn new(blacklist: Vec<String>, tracking: Vec<String>, parameters: &Parameters) -> LinkGenerator
+fn record(&self, database: &mut Database, links: &[Url]) -> rusqlite::Result<()>
+fn next_batch(&mut self, database: &mut Database) -> rusqlite::Result<Vec<Url>>
+fn done(&mut self, database: &mut Database, url: &Url) -> rusqlite::Result<()>
+fn give_up(&mut self, database: &mut Database, url: &Url) -> rusqlite::Result<()>
 
-## Output
+fn clean(link: &Url, tracking: &[String]) -> Option<Url>
+fn allow_links(robots_url: &Url, robots: &Robots) -> Vec<Url>
+```
 
-`add(url)` on its worker's Scheduler. A URL that is sent:
+## `record`: saving links
 
-- is parsed and uses `http` or `https`;
-- has no fragment and no tracking parameters;
-- belongs to a domain of this worker, on a subdomain that is not banned;
-- passes the `Allow` / `Disallow` rules, if they were stored when it was filtered;
-- is not already pending or finished.
+Every link takes this way: links found in pages, redirect targets, `Allow` entries and seeds.
 
-The Link-Generator computes no score; the Scheduler does.
+1. **Clean** it (below).
+2. **Drop** it if its path is `/robots.txt`, or if its host is blacklisted (`blacklist.json`, subdomains included).
+3. **Save** it. A link already known is left as it is.
 
-## Pipeline for a link
+### Cleaning
 
-1. **Canonicalise:** `Url::parse`, remove the fragment, strip tracking parameters, drop non-HTTP schemes.
-2. **Check the subdomain:** drop the link if it is banned or if `is_blacklisted` is true (`blacklist.json`, subdomains included).
-3. **Apply the robots.txt rules:** drop the link if `is_allowed` returns `false`.
-4. **Deduplicate:** drop it if it is finished or in the `pending` set.
-5. **Send:** add it to `pending` and call `add(url)`.
+- Only `http` and `https` links with a host are kept.
+- The fragment (`#...`) is removed.
+- Tracking parameters are removed. They are listed in `tracking.json`; a final `*` matches any ending, as in `utm_*`. Names are case-sensitive.
+- The other parameters stay in their order, exactly as written. An empty query is removed.
+- `Url` itself lowercases the scheme and host and removes a default port.
 
-A URL leaves `pending` when its fetch ends, whether it succeeded or failed.
+## `next_batch`: choosing URLs
+
+The Scheduler calls it at each step of its loop. It fills the queue and takes no more.
+
+| Limit | Setting | Value |
+|---|---|---|
+| URLs queued or being downloaded | `downloads` × 10 | 640 |
+| of one domain, subdomains included | `max_pending_per_domain` | 10 |
+| robots.txt addresses | half of the queue | 320 |
+
+A saved page is **waiting** if it was never downloaded, or if it failed and its retry time has passed.
+
+1. **robots.txt first.** For each subdomain with waiting pages whose robots.txt is missing, unavailable or expired, its robots.txt address is taken. Banned subdomains are skipped.
+2. **Then pages**, only from subdomains whose robots.txt is current and permits crawling. The subdomains found first come first; in each, due retries and then the oldest pages.
+3. **Filter** each page: blacklist, then `Allow` / `Disallow`. A refused page is marked `dropped` and never read again.
+4. **Count** what was taken.
+
+Pages of a new site therefore stay in the database until its robots.txt has been read.
+
+### The pending count
+
+`pending` in the `domains` table counts the URLs taken and not yet done.
+
+- `next_batch` takes at most `10 - pending` URLs from a domain, subdomains included. It then adds what it took.
+- `done(url)` subtracts one. The Scheduler calls it when the request has ended and its result is saved.
+- `give_up(url)` does the same for a dead host. Its robots.txt is not sent again during the run.
+- `main` resets every count to zero when a crawl starts.
+
+`pending` holds the same URLs in memory, so that none is taken twice.
 
 ## `Allow` entries are new links
 
-Each `Allow` entry is registered like a newly found link: resolved against its subdomain, recorded in the database, then run through the pipeline above.
-
-An entry containing `*` or `$` is a pattern with no single URL, so it is not registered. It still counts as a rule in matching.
+After each robots.txt download, the Scheduler passes the result of `allow_links` to `record`. An entry is a link only if it is a path starting with one `/`, without `*` or `$`. The others still count as rules in matching.
 
 ## `Allow` / `Disallow` matching
 
@@ -129,17 +152,19 @@ Rules: `Allow: /search/about`, `Disallow: /search`, `Disallow: /*?sort=`, `Disal
 
 ## robots.txt expiry
 
-robots.txt is saved in the domain's table with its download time. The Link-Generator reads that time and selects robots.txt again once it has expired.
+A stored robots.txt expires after `robots_max_age_ms` (24 hours). It is requested again only if its subdomain has waiting pages. Until the new copy arrives, those pages are not sent. Banned subdomains are never requested again.
 
 ## Known limitations, accepted
 
-- URLs queued before their robots.txt was stored are not checked. This concerns hand-picked seeds.
+- URLs already in the Scheduler are not checked again when new rules arrive.
 - Percent-encoding is not normalised beyond what `Url::parse` does. A rule that encodes a character differently from the URL does not match it.
+- Pages of a subdomain that forbids all crawling stay in the database as waiting.
+- Sites with a very long delay, and dead sites waiting for their next try, keep their places in the queue meanwhile.
+- Subdomains found first are always served first.
+- Reading batches has not been measured on a large database.
+- A retry that is not due when the run ends waits for the next run.
 
 ## Open
 
-- The age at which robots.txt expires (proposed: 24 hours).
-- How a re-selected robots.txt passes the "already finished" check.
-- The list of tracking parameters.
-- How Link-Generator reads the database: how often and how many links at a time.
-- Sending failed pages again once `next_try_at` has passed. The Scheduler already records that time.
+- One worker only: nothing selects the domains where `hash(domain) % N == i`.
+- Trap defences: depth limits and caps on the pages of a site.

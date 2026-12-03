@@ -13,6 +13,14 @@ use crate::robots::Robots;
 
 const TABLES: &str = include_str!("tables.sql");
 
+/// Only for speed, and specific to SQLite, so not in `tables.sql`.
+const INDEXES: &str = "
+CREATE INDEX IF NOT EXISTS pages_new ON pages (host) WHERE \"result\" IS NULL;
+CREATE INDEX IF NOT EXISTS pages_retry ON pages (host, next_try_at)
+    WHERE next_try_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS subdomains_by_domain ON subdomains (domain_hash);
+";
+
 pub struct Database {
     connection: Connection,
 }
@@ -27,6 +35,7 @@ impl Database {
         if !transaction.table_exists(None, "domains")? {
             transaction.execute_batch(TABLES)?;
         }
+        transaction.execute_batch(INDEXES)?;
         transaction.commit()
     }
 
@@ -35,6 +44,8 @@ impl Database {
         let connection = Connection::open(path)?;
         // Workers wait for each other's writes instead of failing.
         connection.busy_timeout(Duration::from_secs(30))?;
+        // Faster writes: a power cut may lose the last ones, never corrupt.
+        connection.pragma_update(None, "synchronous", "NORMAL")?;
         Ok(Self { connection })
     }
 
@@ -80,8 +91,6 @@ impl Database {
             Robots::Unavailable => ("unavailable", None, None),
             Robots::Banned => ("banned", None, None),
         };
-        let since_epoch = fetched_at.duration_since(UNIX_EPOCH).unwrap_or_default();
-
         let transaction = self.write()?;
         add_host(&transaction, host)?;
         transaction.execute(
@@ -92,7 +101,7 @@ impl Database {
                 kind,
                 raw,
                 delay.map(millis),
-                millis(since_epoch),
+                timestamp(fetched_at),
                 *robots == Robots::Banned
             ],
         )?;
@@ -158,6 +167,132 @@ impl Database {
         transaction.commit()
     }
 
+    /// Visits each subdomain with waiting pages and a robots.txt that is
+    /// missing, unavailable or fetched before `fresh_after`, unless banned.
+    /// `visit` gets the host, the pending count of its domain and the
+    /// address of one waiting page; it returns false to stop.
+    pub fn hosts_needing_robots(
+        &self,
+        now: SystemTime,
+        fresh_after: SystemTime,
+        mut visit: impl FnMut(&str, usize, &str) -> Result<bool>,
+    ) -> Result<()> {
+        let mut query = self.connection.prepare_cached(&format!(
+            "SELECT s.host, d.pending, COALESCE(
+                 (SELECT url FROM pages p WHERE p.host = s.host
+                  AND p.\"result\" IS NULL LIMIT 1),
+                 (SELECT url FROM pages p WHERE p.host = s.host
+                  AND p.next_try_at <= ?1 LIMIT 1)) AS page
+             FROM subdomains s CROSS JOIN domains d ON d.hash = s.domain_hash
+             WHERE s.banned = FALSE AND page IS NOT NULL
+               AND (s.robots IS NULL OR s.robots = 'unavailable'
+                    OR s.robots_fetched_at <= ?2)
+             ORDER BY s.rowid"
+        ))?;
+        let mut rows = query.query(params![timestamp(now), timestamp(fresh_after)])?;
+        while let Some(row) = rows.next()? {
+            let (host, page): (String, String) = (row.get(0)?, row.get(2)?);
+            if !visit(&host, row.get(1)?, &page)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Visits each subdomain with waiting pages and a usable robots.txt fetched
+    /// after `fresh_after`. `visit` gets the host and the pending count of its
+    /// domain; it returns false to stop.
+    pub fn hosts_with_pages(
+        &self,
+        now: SystemTime,
+        fresh_after: SystemTime,
+        mut visit: impl FnMut(&str, usize) -> Result<bool>,
+    ) -> Result<()> {
+        let mut query = self.connection.prepare_cached(&format!(
+            "SELECT s.host, d.pending FROM subdomains s
+             CROSS JOIN domains d ON d.hash = s.domain_hash
+             WHERE s.robots IN ('found', 'allow_all') AND s.robots_fetched_at > ?2
+               AND (EXISTS (SELECT 1 FROM pages p WHERE p.host = s.host
+                            AND p.\"result\" IS NULL)
+                    OR EXISTS (SELECT 1 FROM pages p WHERE p.host = s.host
+                               AND p.next_try_at <= ?1))
+             ORDER BY s.rowid"
+        ))?;
+        let mut rows = query.query(params![timestamp(now), timestamp(fresh_after)])?;
+        while let Some(row) = rows.next()? {
+            let host: String = row.get(0)?;
+            if !visit(&host, row.get(1)?)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Visits the waiting pages of a subdomain: due retries first, then new
+    /// ones, oldest first. `visit` returns false to stop.
+    pub fn waiting_pages(
+        &self,
+        host: &str,
+        now: SystemTime,
+        mut visit: impl FnMut(Url) -> bool,
+    ) -> Result<()> {
+        for sql in [
+            "SELECT url FROM pages WHERE host = ?1 AND next_try_at <= ?2 ORDER BY next_try_at",
+            "SELECT url FROM pages WHERE host = ?1 AND \"result\" IS NULL AND ?2 IS NOT NULL
+             ORDER BY rowid",
+        ] {
+            let mut query = self.connection.prepare_cached(sql)?;
+            let mut rows = query.query(params![host, timestamp(now)])?;
+            while let Some(row) = rows.next()? {
+                let url: String = row.get(0)?;
+                if Url::parse(&url).is_ok_and(|url| !visit(url)) {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Marks pages as never to be downloaded.
+    pub fn drop_pages(&mut self, urls: &[Url]) -> Result<()> {
+        let transaction = self.write()?;
+        for url in urls {
+            transaction.execute(
+                "UPDATE pages SET \"result\" = 'dropped', next_try_at = NULL WHERE url = ?1",
+                [url.as_str()],
+            )?;
+        }
+        transaction.commit()
+    }
+
+    /// Counts URLs taken by the Link-Generator, on their domains.
+    pub fn add_pending(&mut self, urls: &[Url]) -> Result<()> {
+        let transaction = self.write()?;
+        for url in urls {
+            transaction.execute(
+                "UPDATE domains SET pending = pending + 1 WHERE hash = ?1",
+                [url_domain(url)],
+            )?;
+        }
+        transaction.commit()
+    }
+
+    /// Uncounts a URL that is done.
+    pub fn remove_pending(&mut self, url: &Url) -> Result<()> {
+        self.connection.execute(
+            "UPDATE domains SET pending = pending - 1 WHERE hash = ?1 AND pending > 0",
+            [url_domain(url)],
+        )?;
+        Ok(())
+    }
+
+    /// Call once when a crawl starts: nothing is pending yet.
+    pub fn reset_pending(&mut self) -> Result<()> {
+        self.connection
+            .execute("UPDATE domains SET pending = 0 WHERE pending <> 0", [])?;
+        Ok(())
+    }
+
     /// The longest robots.txt delay among the subdomains of a domain.
     pub fn longest_delay(&self, name: &str) -> Result<Option<Duration>> {
         let delay_ms: Option<i64> = self.connection.query_row(
@@ -198,6 +333,11 @@ pub fn hash(name: &str) -> u64 {
     hasher.finish()
 }
 
+/// Domain hash of a URL, as stored.
+fn url_domain(url: &Url) -> i64 {
+    hash(domain_name(url.host_str().unwrap_or_default())) as i64
+}
+
 /// Makes sure the rows of `host` and its domain exist.
 fn add_host(transaction: &Transaction, host: &str) -> Result<()> {
     let name = domain_name(host);
@@ -212,6 +352,11 @@ fn add_host(transaction: &Transaction, host: &str) -> Result<()> {
         params![host, hash],
     )?;
     Ok(())
+}
+
+/// Milliseconds since 1970.
+fn timestamp(time: SystemTime) -> i64 {
+    millis(time.duration_since(UNIX_EPOCH).unwrap_or_default())
 }
 
 fn millis(duration: Duration) -> i64 {
@@ -255,6 +400,23 @@ pub mod tests {
     }
 
     impl Database {
+        pub fn result(&self, url: &str) -> Option<String> {
+            let sql = "SELECT \"result\" FROM pages WHERE url = ?1";
+            self.connection.query_row(sql, [url], |row| row.get(0)).unwrap()
+        }
+
+        pub fn pending(&self, domain: &str) -> u32 {
+            let sql = "SELECT pending FROM domains WHERE name = ?1";
+            self.connection.query_row(sql, [domain], |row| row.get(0)).unwrap()
+        }
+
+        /// Every known address.
+        pub fn urls(&self) -> Vec<String> {
+            let mut query = self.connection.prepare("SELECT url FROM pages").unwrap();
+            let rows = query.query_map([], |row| row.get(0));
+            rows.unwrap().map(|row| row.unwrap()).collect()
+        }
+
         /// Path of each downloaded page, with its address.
         pub fn saved(&self) -> Vec<(String, String)> {
             let sql = "SELECT url, path FROM pages WHERE \"result\" = 'ok' ORDER BY url";
@@ -415,6 +577,21 @@ pub mod tests {
         }
         let longest = database.longest_delay("a.com").unwrap();
         assert_eq!(longest, Some(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn pending_counts_and_reset() {
+        let file = TestFile::new("pending");
+        let mut database = Database::open(&file.0).unwrap();
+        let url = Url::parse("http://a.com/").unwrap();
+        database.add_links(&[url.clone()]).unwrap();
+        database.add_pending(&[url.clone(), url.clone()]).unwrap();
+        assert_eq!(database.pending("a.com"), 2);
+        database.remove_pending(&url).unwrap();
+        assert_eq!(database.pending("a.com"), 1);
+        database.reset_pending().unwrap();
+        database.remove_pending(&url).unwrap();
+        assert_eq!(database.pending("a.com"), 0);
     }
 
     #[test]

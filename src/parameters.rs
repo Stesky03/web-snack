@@ -8,10 +8,16 @@ use serde::Deserialize;
 #[serde(deny_unknown_fields)]
 pub struct Parameters {
     pub user_agent: String,
+    /// Downloads at once. The queue holds 10 times as many URLs.
+    pub downloads: usize,
+    /// URLs of one domain queued or being downloaded.
+    pub max_pending_per_domain: usize,
     /// Minimum delay between two requests to a domain.
     pub default_delay_ms: u64,
     /// Delay before asking again for an unavailable robots.txt.
     pub unavailable_delay_ms: u64,
+    /// Age at which a stored robots.txt is requested again.
+    pub robots_max_age_ms: u64,
     /// A host is dropped after this many unavailable answers in a row.
     pub max_robots_tries: u32,
     pub timeout_ms: u64,
@@ -21,6 +27,13 @@ pub struct Parameters {
     /// A page is given up after this many failures.
     pub max_failures: u32,
     pub weights: Weights,
+}
+
+impl Parameters {
+    /// Most URLs the Scheduler holds, queued or being downloaded.
+    pub fn queue_limit(&self) -> usize {
+        self.downloads * 10
+    }
 }
 
 /// Weights of the score terms, see `SCORE.md`. Only `aging` is used so far.
@@ -44,6 +57,12 @@ pub fn load(path: &str) -> Result<Parameters, Box<dyn Error>> {
     if parameters.timeout_ms == 0 || parameters.max_body_bytes == 0 {
         return Err("timeout_ms and max_body_bytes must not be 0".into());
     }
+    if parameters.downloads == 0 || parameters.max_pending_per_domain == 0 {
+        return Err("downloads and max_pending_per_domain must not be 0".into());
+    }
+    if parameters.robots_max_age_ms == 0 {
+        return Err("robots_max_age_ms must not be 0".into());
+    }
     if parameters.max_robots_tries == 0 {
         return Err("max_robots_tries must not be 0".into());
     }
@@ -53,8 +72,8 @@ pub fn load(path: &str) -> Result<Parameters, Box<dyn Error>> {
     Ok(parameters)
 }
 
-/// Domains never to crawl, from a `.json` list of lowercase names.
-pub fn load_blacklist(path: &str) -> Result<Vec<String>, Box<dyn Error>> {
+/// A `.json` list of strings: the blacklist and the tracking parameters.
+pub fn load_list(path: &str) -> Result<Vec<String>, Box<dyn Error>> {
     Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
 }
 
@@ -66,8 +85,11 @@ pub mod tests {
     pub fn small() -> Parameters {
         Parameters {
             user_agent: "test".into(),
+            downloads: 8,
+            max_pending_per_domain: 10,
             default_delay_ms: 50,
             unavailable_delay_ms: 200,
+            robots_max_age_ms: 86_400_000,
             max_robots_tries: 3,
             timeout_ms: 500,
             max_body_bytes: 10,

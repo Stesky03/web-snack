@@ -1,7 +1,10 @@
 {
   "user_agent": "web-snack/0.1",
+  "downloads": 64,
+  "max_pending_per_domain": 10,
   "default_delay_ms": 1000,
   "unavailable_delay_ms": 600000,
+  "robots_max_age_ms": 86400000,
   "max_robots_tries": 3,
   "timeout_ms": 10000,
   "max_body_bytes": 2000000,
