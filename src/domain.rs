@@ -53,6 +53,16 @@ impl Database {
             transaction
                 .execute_batch("ALTER TABLE subdomains ADD COLUMN ban_reason VARCHAR(1024)")?;
         }
+        // A database made before failed robots.txt had a next try gains the
+        // columns; those that failed may be tried at once.
+        if !transaction.column_exists(None, "subdomains", "robots_next_try_at")? {
+            transaction.execute_batch(
+                "ALTER TABLE subdomains ADD COLUMN robots_tries INTEGER DEFAULT 0 NOT NULL;
+                 ALTER TABLE subdomains ADD COLUMN robots_next_try_at BIGINT;
+                 UPDATE subdomains SET robots_next_try_at = robots_fetched_at
+                 WHERE robots = 'unavailable';",
+            )?;
+        }
         // A database made before the sites took turns gains the columns.
         if !transaction.column_exists(None, "domains", "vruntime")? {
             transaction.execute_batch(
@@ -114,6 +124,28 @@ impl Database {
 
     /// Stores the robots.txt of `host`, replacing the previous one.
     pub fn insert(&mut self, host: &str, robots: &Robots, fetched_at: SystemTime) -> Result<()> {
+        self.store_robots(host, robots, fetched_at, None)
+    }
+
+    /// Records that the robots.txt of `host` is unavailable. The next try is
+    /// after `wait`; from failure `max` in a row on, only when it expires.
+    pub fn add_robots_failure(
+        &mut self,
+        host: &str,
+        fetched_at: SystemTime,
+        wait: Duration,
+        max: u32,
+    ) -> Result<()> {
+        self.store_robots(host, &Robots::Unavailable, fetched_at, Some((wait, max)))
+    }
+
+    fn store_robots(
+        &mut self,
+        host: &str,
+        robots: &Robots,
+        fetched_at: SystemTime,
+        retry: Option<(Duration, u32)>,
+    ) -> Result<()> {
         let (kind, raw, delay) = match robots {
             Robots::Found { raw, delay, .. } => ("found", Some(raw), *delay),
             Robots::AllowAll => ("allow_all", None, None),
@@ -140,6 +172,19 @@ impl Database {
                 reason.is_some(),
                 reason
             ],
+        )?;
+        let (tries, next_try) = match retry {
+            Some((wait, max)) => {
+                let sql = "SELECT robots_tries + 1 FROM subdomains WHERE host = ?1";
+                let tries: u32 = transaction.query_row(sql, [host], |row| row.get(0))?;
+                let next_try = timestamp(fetched_at).saturating_add(millis(wait));
+                (tries, (tries < max).then_some(next_try))
+            }
+            None => (0, None),
+        };
+        transaction.execute(
+            "UPDATE subdomains SET robots_tries = ?2, robots_next_try_at = ?3 WHERE host = ?1",
+            params![host, tries, next_try],
         )?;
         transaction.execute("DELETE FROM rules WHERE host = ?1", [host])?;
         if let Robots::Found { allow, disallow, .. } = robots {
@@ -294,7 +339,8 @@ impl Database {
     }
 
     /// Visits each subdomain with waiting pages and a robots.txt that is
-    /// missing, unavailable or fetched before `fresh_after`, unless banned.
+    /// missing, due for another try or fetched before `fresh_after`, unless
+    /// banned. One that waits for its next try is left out.
     /// `visit` gets the host and the address of one waiting page; it returns
     /// false to stop.
     pub fn hosts_needing_robots(
@@ -311,8 +357,8 @@ impl Database {
                   AND p.next_try_at <= ?1 LIMIT 1)) AS page
              FROM subdomains s
              WHERE s.banned = FALSE AND page IS NOT NULL
-               AND (s.robots IS NULL OR s.robots = 'unavailable'
-                    OR s.robots_fetched_at <= ?2)
+               AND (s.robots IS NULL OR s.robots_next_try_at <= ?1
+                    OR (s.robots_next_try_at IS NULL AND s.robots_fetched_at <= ?2))
              ORDER BY s.rowid",
         )?;
         let mut rows = query.query(params![timestamp(now), timestamp(fresh_after)])?;

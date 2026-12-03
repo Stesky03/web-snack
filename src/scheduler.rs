@@ -3,7 +3,7 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BinaryHeap, HashMap, HashSet},
+    collections::{BinaryHeap, HashSet},
     error::Error,
     time::{Duration, Instant, SystemTime},
 };
@@ -88,10 +88,6 @@ pub struct Scheduler {
     /// Domains with a download in progress.
     busy: HashSet<String>,
     last_requests: LastRequests,
-    /// Hosts whose robots.txt was unavailable, keyed by full host name.
-    unavailable: LastRequests,
-    /// Unavailable answers in a row, keyed by full host name.
-    robots_tries: HashMap<String, u32>,
     start: Instant,
     added: u64,
 }
@@ -114,8 +110,6 @@ impl Scheduler {
             requests: JoinSet::new(),
             busy: HashSet::new(),
             last_requests: LastRequests::new(),
-            unavailable: LastRequests::new(),
-            robots_tries: HashMap::new(),
             start: Instant::now(),
             added: 0,
         })
@@ -228,15 +222,12 @@ impl Scheduler {
 
     /// How long until `url` may be requested; `None` while its domain is busy.
     fn wait(&self, url: &Url) -> Option<Duration> {
-        let host = url.host_str().unwrap_or_default();
-        let domain = domain_name(host);
+        let domain = domain_name(url.host_str().unwrap_or_default());
         if self.busy.contains(domain) {
             return None;
         }
-        let remaining = |last: &LastRequest| last.delay.saturating_sub(last.at.elapsed());
-        let domain = self.last_requests.get(domain).map(remaining);
-        let host = self.unavailable.get(host).map(remaining);
-        Some(domain.max(host).unwrap_or_default())
+        let last = self.last_requests.get(domain);
+        Some(last.map_or(Duration::ZERO, |last| last.delay.saturating_sub(last.at.elapsed())))
     }
 
     /// Starts the download of `next`, or of its robots.txt if that is missing.
@@ -244,17 +235,17 @@ impl Scheduler {
     fn start_request(&mut self, next: ScoredUrl) -> Result<bool, Box<dyn Error>> {
         let host = next.url.host_str().unwrap_or_default();
         let robots = self.database.get(host)?;
-        let forbidden = matches!(robots, Some(Robots::DisallowAll | Robots::Banned(_)));
-        if self.gave_up(host) {
-            self.links.give_up(&mut self.database, &next.url)?;
-            return Ok(false);
-        }
-        if forbidden && !is_robots(&next.url) {
+        // A page goes back to the database: forbidden, or its robots.txt has
+        // failed and the Link-Generator will send it when it is due.
+        let refused = matches!(
+            robots,
+            Some(Robots::DisallowAll | Robots::Banned(_) | Robots::Unavailable)
+        );
+        if refused && !is_robots(&next.url) {
             self.links.done(&mut self.database, &next.url)?;
             return Ok(false);
         }
-        let missing = matches!(robots, None | Some(Robots::Unavailable));
-        let (kind, url) = if missing || is_robots(&next.url) {
+        let (kind, url) = if robots.is_none() || is_robots(&next.url) {
             (Kind::Robots, next.url.join("/robots.txt")?)
         } else {
             (Kind::Page, next.url.clone())
@@ -290,12 +281,11 @@ impl Scheduler {
             Kind::Robots => {
                 let robots = self.store_robots(&next.url, &host, outcome)?;
                 self.update_last_request(&host)?;
-                if robots == Robots::Unavailable && self.gave_up(&host) {
-                    self.links.give_up(&mut self.database, &next.url)?;
-                } else if robots == Robots::Unavailable || !is_robots(&next.url) {
-                    self.heap.push(next);
-                } else {
+                // A failed robots.txt leaves the queue until its next try.
+                if robots == Robots::Unavailable || is_robots(&next.url) {
                     self.links.done(&mut self.database, &next.url)?;
+                } else {
+                    self.heap.push(next);
                 }
             }
             Kind::Page => {
@@ -319,28 +309,17 @@ impl Scheduler {
             self.links.record(&mut self.database, &[link])?;
         }
         let robots = robots::from_outcome(outcome, &self.parameters.user_agent);
-        self.database.insert(host, &robots, SystemTime::now())?;
+        let now = SystemTime::now();
+        if robots == Robots::Unavailable {
+            let wait = Duration::from_millis(self.parameters.unavailable_delay_ms);
+            let max = self.parameters.max_robots_tries;
+            self.database.add_robots_failure(host, now, wait, max)?;
+        } else {
+            self.database.insert(host, &robots, now)?;
+        }
         let allowed = allow_links(&page.join("/robots.txt")?, &robots);
         self.links.record(&mut self.database, &allowed)?;
-
-        if robots == Robots::Unavailable {
-            let delay = Duration::from_millis(self.parameters.unavailable_delay_ms);
-            let at = Instant::now();
-            *self.robots_tries.entry(host.to_owned()).or_default() += 1;
-            self.unavailable.insert(host.to_owned(), LastRequest { at, delay });
-        } else {
-            self.robots_tries.remove(host);
-        }
-        if robots != Robots::Unavailable || self.gave_up(host) {
-            self.unavailable.remove(host);
-        }
         Ok(robots)
-    }
-
-    /// Whether robots.txt was unavailable too many times in this run.
-    fn gave_up(&self, host: &str) -> bool {
-        let tries = self.robots_tries.get(host).copied().unwrap_or_default();
-        tries >= self.parameters.max_robots_tries
     }
 
     async fn store_page(&mut self, url: &Url, outcome: Outcome) -> Result<(), Box<dyn Error>> {
@@ -553,24 +532,47 @@ mod tests {
         assert_eq!(paths(&requests), ["/robots.txt"]);
     }
 
+    /// Runs a crawl of one seed, then a second one after `unavailable_delay_ms`.
+    /// Returns the paths requested by each.
+    async fn two_runs(name: &str, reply: fn(&str) -> &'static str) -> [Vec<String>; 2] {
+        let file = TestFile::new(name);
+        let folder = TestFolder::new(name);
+        let (base, requests) = server(reply);
+        let mut runs = Vec::new();
+        for _ in 0..2 {
+            let mut database = Database::open(&file.0).unwrap();
+            database.reset_workers(1).unwrap();
+            let files = Files::new(&folder.0);
+            let mut scheduler = Scheduler::new(small(), database, files, generator()).unwrap();
+            seed(&mut scheduler, &[Url::parse(&format!("{base}/a")).unwrap()]).unwrap();
+            let run = tokio::time::timeout(Duration::from_secs(5), scheduler.run());
+            run.await.expect("endless loop").unwrap();
+            runs.push(requests.try_iter().map(|(path, _)| path).collect());
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        runs.try_into().unwrap()
+    }
+
     #[tokio::test]
-    async fn unavailable_robots_is_asked_again_later() {
+    async fn failed_robots_leaves_the_queue_and_is_asked_again_when_due() {
         use std::sync::atomic::{AtomicBool, Ordering};
         static ASKED: AtomicBool = AtomicBool::new(false);
-        let (_file, requests) = crawl("unavailable", &["/a"], |path| match path {
+        let runs = two_runs("unavailable", |path| match path {
             "/robots.txt" if !ASKED.swap(true, Ordering::Relaxed) => BROKEN,
             "/robots.txt" => NOT_FOUND,
             _ => PAGE,
         })
         .await;
-        assert_eq!(paths(&requests), ["/robots.txt", "/robots.txt", "/a"]);
-        assert!(requests[1].1 - requests[0].1 >= Duration::from_millis(200));
+        // The first crawl does not wait for the next try.
+        assert_eq!(runs[0], ["/robots.txt"]);
+        assert_eq!(runs[1], ["/robots.txt", "/a"]);
     }
 
     #[tokio::test]
-    async fn dead_site_is_given_up_after_three_tries() {
+    async fn dead_site_is_asked_once_each_time() {
+        assert_eq!(two_runs("dead-seed", |_| BROKEN).await, [["/robots.txt"]; 2]);
         let (_file, requests) = crawl("dead", &["/a", "/b"], |_| BROKEN).await;
-        assert_eq!(paths(&requests), ["/robots.txt"; 3]);
+        assert_eq!(paths(&requests), ["/robots.txt"]);
     }
 
     #[tokio::test]
@@ -585,19 +587,6 @@ mod tests {
         failures.sort();
         assert!(failures[0].0.ends_with("/busy") && failures[0].2.is_some());
         assert!(failures[1].0.ends_with("/gone") && failures[1].2.is_none());
-    }
-
-    #[tokio::test]
-    async fn seed_on_a_dead_site_stops_after_three_tries() {
-        let file = TestFile::new("dead-seed");
-        let folder = TestFolder::new("dead-seed");
-        let (base, requests) = server(|_| BROKEN);
-        let database = Database::open(&file.0).unwrap();
-        let mut scheduler = Scheduler::new(small(), database, Files::new(&folder.0), generator()).unwrap();
-        seed(&mut scheduler, &[Url::parse(&base).unwrap()]).unwrap();
-        scheduler.run().await.unwrap();
-        let requests: Vec<_> = requests.try_iter().collect();
-        assert_eq!(paths(&requests), ["/robots.txt"; 3]);
     }
 
     /// Serves `hosts` of this machine (127.0.0.x), each request in `slow` time.
@@ -760,20 +749,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn site_that_dies_after_its_robots_expired_is_given_up() {
+    async fn queued_page_is_released_if_its_robots_has_failed() {
         let file = TestFile::new("dies");
         let folder = TestFolder::new("dies");
         let (base, requests) = server(|_| BROKEN);
         let url = Url::parse(&format!("{base}/a")).unwrap();
         let mut database = Database::open(&file.0).unwrap();
         database.add_links(&[url.clone()]).unwrap();
-        database.insert("127.0.0.1", &Robots::Unavailable, SystemTime::now()).unwrap();
+        database.insert("127.0.0.1", &Robots::AllowAll, SystemTime::now()).unwrap();
         let mut scheduler = Scheduler::new(small(), database, Files::new(&folder.0), generator()).unwrap();
-        // A page already queued next to the robots.txt of the Link-Generator.
-        scheduler.add(url);
+        scheduler.refill().unwrap();
+        let wait = Duration::from_secs(600);
+        scheduler.database.add_robots_failure("127.0.0.1", SystemTime::now(), wait, 3).unwrap();
         let run = tokio::time::timeout(Duration::from_secs(5), scheduler.run());
         run.await.expect("endless loop").unwrap();
-        assert_eq!(requests.try_iter().count(), 3);
+        assert_eq!(requests.try_iter().count(), 0);
+        assert_eq!(scheduler.database.pending("127.0.0.1"), 0);
+        assert_eq!(scheduler.database.urls(), [url.as_str()]);
     }
 
     #[test]

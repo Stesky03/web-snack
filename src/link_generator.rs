@@ -20,8 +20,6 @@ pub struct LinkGenerator {
     workers: usize,
     /// URLs queued or in flight.
     pending: HashSet<Url>,
-    /// robots.txt addresses not to send again in this run.
-    given_up: HashSet<Url>,
     /// Domains never to crawl, with all their subdomains.
     blacklist: Vec<String>,
     /// Query parameters to remove; a final `*` matches any ending.
@@ -47,7 +45,6 @@ impl LinkGenerator {
             worker,
             workers,
             pending: HashSet::new(),
-            given_up: HashSet::new(),
             blacklist,
             tracking,
             robots_max_age: Duration::from_millis(parameters.robots_max_age_ms),
@@ -98,7 +95,6 @@ impl LinkGenerator {
                 if let Ok(url) = url
                     && *queued < self.max_pending_per_domain
                     && !self.pending.contains(&url)
-                    && !self.given_up.contains(&url)
                     && !self.blacklisted(&url)
                 {
                     *queued += 1;
@@ -178,13 +174,6 @@ impl LinkGenerator {
             database.remove_pending(url)?;
         }
         Ok(())
-    }
-
-    /// Like `done`, for a URL of a dead host: its robots.txt is not sent again
-    /// in this run.
-    pub fn give_up(&mut self, database: &mut Database, url: &Url) -> rusqlite::Result<()> {
-        self.given_up.extend(url.join("/robots.txt").ok());
-        self.done(database, url)
     }
 
     /// Whether the domain of `host` belongs to this worker.
@@ -631,14 +620,57 @@ mod tests {
     }
 
     #[test]
-    fn given_up_robots_is_not_sent_again() {
-        let (_file, mut database) = database("given-up");
+    fn failed_robots_is_sent_only_when_due() {
+        let (_file, mut database) = database("robots-due");
         let mut generator = generator();
         generator.record(&mut database, &pages("a.com", 1)).unwrap();
-        let robots = generator.next_batch(&mut database).unwrap().remove(0);
-        generator.give_up(&mut database, &robots).unwrap();
-        assert_eq!(database.pending("a.com"), 0);
+        let robots = url("http://a.com/robots.txt");
+        let wait = Duration::from_millis(100);
+        for _ in 0..2 {
+            assert_eq!(generator.next_batch(&mut database).unwrap(), [robots.clone()]);
+            database.add_robots_failure("a.com", SystemTime::now(), wait, 3).unwrap();
+            generator.done(&mut database, &robots).unwrap();
+            // It takes no place while it waits, even after a restart.
+            assert!(generator.pending.is_empty());
+            assert!(generator.next_batch(&mut database).unwrap().is_empty());
+            assert!(batch(&mut self::generator(), &mut database).is_empty());
+            std::thread::sleep(wait * 2);
+        }
+        // The third failure is the last, until it expires.
+        assert_eq!(generator.next_batch(&mut database).unwrap(), [robots.clone()]);
+        database.add_robots_failure("a.com", SystemTime::now(), wait, 3).unwrap();
+        generator.done(&mut database, &robots).unwrap();
+        std::thread::sleep(wait * 2);
         assert!(generator.next_batch(&mut database).unwrap().is_empty());
+        database.add_robots_failure("a.com", SystemTime::now() - DAY - DAY, wait, 3).unwrap();
+        assert_eq!(generator.next_batch(&mut database).unwrap(), [robots]);
+    }
+
+    #[test]
+    fn waiting_hosts_leave_their_places_to_new_ones() {
+        let (_file, mut database) = database("robots-places");
+        let mut generator = generator_for(20, 10);
+        for i in 0..40 {
+            let host = format!("dead{i}.com");
+            generator.record(&mut database, &pages(&host, 1)).unwrap();
+            database.add_robots_failure(&host, SystemTime::now(), DAY, 3).unwrap();
+        }
+        generator.record(&mut database, &pages("new.com", 1)).unwrap();
+        assert_eq!(batch(&mut generator, &mut database), ["http://new.com/robots.txt"]);
+    }
+
+    #[test]
+    fn answer_clears_the_failures() {
+        let (_file, mut database) = database("robots-clear");
+        let now = SystemTime::now();
+        database.add_links(&[url("http://a.com/x")]).unwrap();
+        database.add_robots_failure("a.com", now, Duration::ZERO, 2).unwrap();
+        database.insert("a.com", &Robots::AllowAll, now).unwrap();
+        assert_eq!(batch(&mut generator(), &mut database), ["http://a.com/x"]);
+        database.reset_pending().unwrap();
+        // First failure again, so another try is due.
+        database.add_robots_failure("a.com", now, Duration::ZERO, 2).unwrap();
+        assert_eq!(batch(&mut generator(), &mut database), ["http://a.com/robots.txt"]);
     }
 
     #[test]
@@ -648,7 +680,7 @@ mod tests {
         generator().record(&mut database, &links.map(url)).unwrap();
         let now = SystemTime::now();
         database.insert("old.com", &Robots::AllowAll, now - DAY - DAY).unwrap();
-        database.insert("down.com", &Robots::Unavailable, now).unwrap();
+        database.add_robots_failure("down.com", now, Duration::ZERO, 3).unwrap();
         database.insert("no.com", &Robots::DisallowAll, now).unwrap();
         database.insert("ban.com", &Robots::Banned("test".into()), now - DAY - DAY).unwrap();
         let mut sent = batch(&mut generator(), &mut database);

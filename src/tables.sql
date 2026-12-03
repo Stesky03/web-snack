@@ -22,6 +22,8 @@ CREATE TABLE domains (
 );
 
 -- One row per subdomain. "robots" is empty until robots.txt is fetched.
+-- "robots_tries" counts its failures in a row. "robots_next_try_at" is set only
+-- while it is unavailable and is to be tried again.
 CREATE TABLE subdomains (
     host VARCHAR(255) NOT NULL PRIMARY KEY,
     domain_hash BIGINT NOT NULL,
@@ -30,7 +32,9 @@ CREATE TABLE subdomains (
     delay_ms BIGINT,
     robots_fetched_at BIGINT,
     banned BOOLEAN DEFAULT FALSE NOT NULL,
-    ban_reason VARCHAR(1024)
+    ban_reason VARCHAR(1024),
+    robots_tries INTEGER DEFAULT 0 NOT NULL,
+    robots_next_try_at BIGINT
 );
 
 -- One row per Allow (true) or Disallow (false) entry.

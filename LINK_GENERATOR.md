@@ -27,7 +27,6 @@ fn new(blacklist: Vec<String>, tracking: Vec<String>, parameters: &Parameters, w
 fn record(&self, database: &mut Database, links: &[Url]) -> rusqlite::Result<()>
 fn next_batch(&mut self, database: &mut Database) -> rusqlite::Result<Vec<Url>>
 fn done(&mut self, database: &mut Database, url: &Url) -> rusqlite::Result<()>
-fn give_up(&mut self, database: &mut Database, url: &Url) -> rusqlite::Result<()>
 
 fn clean(link: &Url, tracking: &[String]) -> Option<Url>
 fn allow_links(robots_url: &Url, robots: &Robots) -> Vec<Url>
@@ -62,7 +61,7 @@ The Scheduler calls it at each step of its loop. It fills the queue and takes no
 
 A saved page is **waiting** if it was never downloaded, or if it failed and its retry time has passed.
 
-1. **robots.txt first.** In the order the subdomains were found, for each one with waiting pages whose robots.txt is missing, unavailable or expired, its robots.txt address is taken. Banned subdomains are skipped.
+1. **robots.txt first.** In the order the subdomains were found, for each one with waiting pages whose robots.txt is missing, due for another try or expired, its robots.txt address is taken. Banned subdomains are skipped.
 2. **Then pages**, one from each domain with no page pending, lowest turn first (see "Taking turns"). Only subdomains whose robots.txt is current and permits crawling count. Inside a domain, subdomains with due retries come first, then the one with the oldest page.
 3. **Filter** each page: blacklist, then `Allow` / `Disallow`. A refused page is marked `dropped` and never read again.
 4. **Count** what was taken.
@@ -75,7 +74,6 @@ Pages of a new site therefore stay in the database until its robots.txt has been
 
 - `next_batch` takes a page only from a domain whose count is 0. It then adds what it took.
 - `done(url)` subtracts one. The Scheduler calls it when the request has ended and its result is saved.
-- `give_up(url)` does the same for a dead host. Its robots.txt is not sent again during the run.
 - `main` resets every count to zero when a crawl starts.
 
 `pending` holds the same URLs in memory, so that none is taken twice.
@@ -173,6 +171,14 @@ Rules: `Allow: /search/about`, `Disallow: /search`, `Disallow: /*?sort=`, `Disal
 
 `cargo test` runs the tests at the bottom of `src/link_generator.rs`: prefixes, `*`, `$`, precedence, blocking everything and empty entries.
 
+## Failed robots.txt
+
+A robots.txt that is unavailable leaves the Scheduler at once, so it holds no place in the queue. The database keeps the number of failures in a row and the time of the next try, `unavailable_delay_ms` (10 minutes) later. `next_batch` takes it only when that time has passed. After `max_robots_tries` failures in a row there is no next try: it is asked again only when it expires (24 hours). One usable answer clears the count. A restart changes none of this.
+
+A page already queued when its robots.txt fails is released too. It stays saved and waits for a usable robots.txt.
+
+A crawl does not wait for tries that are not due: they are left for the next run, as with pages.
+
 ## robots.txt expiry
 
 A stored robots.txt expires after `robots_max_age_ms` (24 hours). It is requested again only if its subdomain has waiting pages. Until the new copy arrives, those pages are not sent. Banned subdomains are never requested again.
@@ -182,7 +188,7 @@ A stored robots.txt expires after `robots_max_age_ms` (24 hours). It is requeste
 - URLs already in the Scheduler are not checked again when new rules arrive.
 - Percent-encoding is not normalised beyond what `Url::parse` does. A rule that encodes a character differently from the URL does not match it.
 - Pages of a subdomain that forbids all crawling stay in the database as waiting.
-- Sites with a very long delay, and dead sites waiting for their next try, keep their places in the queue meanwhile.
+- Sites with a very long delay keep their places in the queue meanwhile.
 - robots.txt is requested in the order the subdomains were found, not by turn.
 - Each visit of a domain reads all its subdomains: slow for a domain with a very large number of them.
 - A domain's page waits its time in the queue; its turn is fixed when it enters.

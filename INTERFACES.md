@@ -20,7 +20,7 @@ struct Parameters {
     default_delay_ms: u64,
     unavailable_delay_ms: u64, // wait after robots.txt is unavailable
     robots_max_age_ms: u64,    // then robots.txt is requested again
-    max_robots_tries: u32,     // then the host is dropped for this run
+    max_robots_tries: u32,     // then robots.txt is asked again only once expired
     timeout_ms: u64,
     max_body_bytes: u64,
     max_files_bytes: u64,      // the crawl stops when the files folder reaches it
@@ -62,7 +62,7 @@ fn add(&mut self, url: Url)
 ```
 
 - **Link-Generator guarantees:** the URL is clean and not already pending. It is either a robots.txt address that must be requested, or a waiting page permitted by the current robots.txt (see `LINK_GENERATOR.md`). It belongs to one of this worker's domains.
-- **Scheduler guarantees:** it calls `done(url)` when the request of a URL has ended, or `give_up(url)` if the host is dead.
+- **Scheduler guarantees:** it calls `done(url)` when the request of a URL has ended, or when it is released without a request.
 - **Seeds** are saved through `record` like any link, so they are cleaned and filtered, and reach the Scheduler in a batch.
 - **Scheduler requires:** the above. It computes the score itself (see `SCORE.md`); the caller passes none.
 
@@ -168,6 +168,7 @@ fn create(path: &str) -> Result<()>
 fn open(path: &str) -> Result<Database>
 fn get(&self, host: &str) -> Result<Option<Robots>>
 fn insert(&mut self, host: &str, robots: &Robots, fetched_at: SystemTime) -> Result<()>
+fn add_robots_failure(&mut self, host: &str, fetched_at: SystemTime, wait: Duration, max: u32) -> Result<()>
 fn add_links(&mut self, links: &[Url]) -> Result<()>
 fn add_page(&mut self, url: &Url, path: &str) -> Result<()>
 fn add_failure(&mut self, url: &Url, result: &str, first: Duration, max: u32) -> Result<()>
@@ -199,6 +200,7 @@ fn files_bytes(&self) -> Result<u64>
 
 - set `share` after `open`, or the default weights are used (`Scheduler::new` does it);
 - call `charge` once for each page request that has ended, before `done`;
+- store an `Unavailable` result with `add_robots_failure`, not with `insert`;
 - call `insert` only for domains its worker owns. `add_links` accepts any domain;
 - pass host names as `Url::host_str` returns them (lowercase);
 - not fetch pages of a host whose value is `Unavailable`, `DisallowAll` or `Banned`.
@@ -207,6 +209,7 @@ fn files_bytes(&self) -> Result<u64>
 
 - `get` returns the last value passed to `insert`. `None` means robots.txt was never fetched.
 - `insert` replaces the old value and its rules together. Nobody sees half of a change.
+- `add_robots_failure` stores `Unavailable`, counts the failure and sets the next try to `fetched_at + wait`. From failure `max` in a row on there is no next try, and only expiry applies. `insert` clears the failures.
 - `insert` saves the download time, and sets `banned` and `ban_reason` when the value is `Banned`.
 - `add_links` keeps known links unchanged. A link without a host is dropped.
 - `add_page` records a success and clears earlier failures. The caller must save the file first.
@@ -266,7 +269,7 @@ struct LastRequest {
 HashMap<String /* registrable domain */, LastRequest>
 ```
 
-- **Scheduler guarantees:** it updates the entry for every request, including robots.txt. `delay` is at least `default_delay_ms`, and any longer `Crawl-delay` is kept in full. After `Unavailable`, only that host waits `unavailable_delay_ms` (after `max_robots_tries` in a row its URLs are dropped for this run), in a second map of the Scheduler keyed by host.
+- **Scheduler guarantees:** it updates the entry for every request, including robots.txt. `delay` is at least `default_delay_ms`, and any longer `Crawl-delay` is kept in full. The wait after `Unavailable` is not here: it is in the database (`robots_next_try_at`), and the URL leaves the Scheduler meanwhile.
 - **Readers must:** test `at.elapsed() >= delay`. `at + delay` can overflow, because a site may ask for any delay.
 - **Readers can rely on:** the domain is ready when `now >= at + delay`. No entry means ready.
 - The delay starts when a request ends. It is the longest one the domain's subdomains ask for.
@@ -288,7 +291,7 @@ Defined in `src/tables.sql` and `src/workers.sql`, in standard SQL. `create` mak
 | Table | One row per | Columns |
 |---|---|---|
 | `domains` | site | `hash`, `name`, `pending`, `worker`, `vruntime`, `turn`, `last_visit`, and the totals `responses`, `errors`, `total_elapsed_ms`, `total_bytes` |
-| `subdomains` | subdomain | `host`, `domain_hash`, `robots`, `raw`, `delay_ms`, `robots_fetched_at`, `banned`, `ban_reason` |
+| `subdomains` | subdomain | `host`, `domain_hash`, `robots`, `raw`, `delay_ms`, `robots_fetched_at`, `banned`, `ban_reason`, `robots_tries`, `robots_next_try_at` |
 | `rules` | `Allow` or `Disallow` entry | `host`, `allow`, `pattern` |
 | `pages` | address | `url`, `host`, `result`, `path`, `failures`, `next_try_at`, `simhash` |
 
