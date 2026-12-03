@@ -3,7 +3,10 @@
 -- Times are milliseconds; dates are milliseconds since 1970.
 
 -- One row per site.
--- "pending" counts the addresses taken by the Link-Generator and not yet done.
+-- "pending" counts the pages taken by the Link-Generator and not yet done.
+-- "worker" is the owner. "vruntime" is the time used, see LINK_GENERATOR.md.
+-- "turn" orders the sites, lowest first; it is empty while a site has no page
+-- to download. "last_visit" is the time it was found until the first visit.
 CREATE TABLE domains (
     hash BIGINT NOT NULL PRIMARY KEY,
     name VARCHAR(255) NOT NULL,
@@ -11,7 +14,11 @@ CREATE TABLE domains (
     errors BIGINT DEFAULT 0 NOT NULL,
     total_elapsed_ms BIGINT DEFAULT 0 NOT NULL,
     total_bytes BIGINT DEFAULT 0 NOT NULL,
-    pending INTEGER DEFAULT 0 NOT NULL
+    pending INTEGER DEFAULT 0 NOT NULL,
+    worker INTEGER DEFAULT 0 NOT NULL,
+    vruntime DOUBLE PRECISION DEFAULT 0 NOT NULL,
+    turn DOUBLE PRECISION,
+    last_visit BIGINT DEFAULT 0 NOT NULL
 );
 
 -- One row per subdomain. "robots" is empty until robots.txt is fetched.

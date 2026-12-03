@@ -4,7 +4,7 @@ File: `src/link_generator.rs`. One instance per worker thread.
 
 ## Status
 
-Implemented and unit-tested: cleaning, saving, filtering, batches, `Allow` entries, retries, robots.txt expiry and the blacklist.
+Implemented and unit-tested: cleaning, taking turns, saving, filtering, batches, `Allow` entries, retries, robots.txt expiry and the blacklist.
 
 ## Role
 
@@ -56,13 +56,14 @@ The Scheduler calls it at each step of its loop. It fills the queue and takes no
 | Limit | Setting | Value |
 |---|---|---|
 | URLs queued or being downloaded, all workers | `downloads` × 10 | 640 |
-| of one domain, subdomains included | `max_pending_per_domain` | 10 |
+| pages of one domain, subdomains included | fixed | 1 |
+| robots.txt addresses of one domain | `max_pending_per_domain` | 10 |
 | robots.txt addresses, all workers | half of the queue | 320 |
 
 A saved page is **waiting** if it was never downloaded, or if it failed and its retry time has passed.
 
-1. **robots.txt first.** For each subdomain with waiting pages whose robots.txt is missing, unavailable or expired, its robots.txt address is taken. Banned subdomains are skipped.
-2. **Then pages**, only from subdomains whose robots.txt is current and permits crawling. The subdomains found first come first; in each, due retries and then the oldest pages.
+1. **robots.txt first.** In the order the subdomains were found, for each one with waiting pages whose robots.txt is missing, unavailable or expired, its robots.txt address is taken. Banned subdomains are skipped.
+2. **Then pages**, one from each domain with no page pending, lowest turn first (see "Taking turns"). Only subdomains whose robots.txt is current and permits crawling count. Inside a domain, subdomains with due retries come first, then the one with the oldest page.
 3. **Filter** each page: blacklist, then `Allow` / `Disallow`. A refused page is marked `dropped` and never read again.
 4. **Count** what was taken.
 
@@ -70,14 +71,36 @@ Pages of a new site therefore stay in the database until its robots.txt has been
 
 ### The pending count
 
-`pending` in the `domains` table counts the URLs taken and not yet done.
+`pending` in the `domains` table counts the pages taken and not yet done. robots.txt addresses are counted in memory only.
 
-- `next_batch` takes at most `10 - pending` URLs from a domain, subdomains included. It then adds what it took.
+- `next_batch` takes a page only from a domain whose count is 0. It then adds what it took.
 - `done(url)` subtracts one. The Scheduler calls it when the request has ended and its result is saved.
 - `give_up(url)` does the same for a dead host. Its robots.txt is not sent again during the run.
 - `main` resets every count to zero when a crawl starts.
 
 `pending` holds the same URLs in memory, so that none is taken twice.
+
+## Taking turns
+
+Sites share the queue in the way Linux CFS shares a processor. Each domain has a `vruntime`: the time it has used, in milliseconds.
+
+```
+when a page request ends, in success or failure:
+    vruntime = vruntime + share.delay * delay + share.response * elapsed
+    last_visit = now
+
+turn = vruntime + share.wait * last_visit
+```
+
+- The domain with the lowest `turn` is served first. Slow sites and sites with a long delay get fewer visits.
+- The delay counts for at most one day. robots.txt requests cost nothing.
+- **Floor:** the highest `vruntime` a worker has picked. It never goes down and is kept for the next crawl (the lowest of all workers).
+- **New site:** it enters the line when its robots.txt is usable, with `vruntime = max(vruntime, floor - share.new_bonus_ms)`. It is ahead of the others, but only for a limited time.
+- **Parked site:** a domain with no page to download, now or at a later retry, has an empty `turn` and leaves the line. A new link or a new robots.txt puts it back, by the same rule as a new site, so it has not saved up time.
+- **`share.wait`:** 0 means that only the time used counts. Keep it small: a worker's `vruntime` values grow far more slowly than the clock, so a weight of 1 is almost plain round-robin.
+- `reset_turns` computes every `turn` again when a crawl starts, because the weights may have changed.
+
+Each domain row holds its worker, so a worker reads only its own domains through the index `domains_by_turn`.
 
 ## `Allow` entries are new links
 
@@ -160,8 +183,10 @@ A stored robots.txt expires after `robots_max_age_ms` (24 hours). It is requeste
 - Percent-encoding is not normalised beyond what `Url::parse` does. A rule that encodes a character differently from the URL does not match it.
 - Pages of a subdomain that forbids all crawling stay in the database as waiting.
 - Sites with a very long delay, and dead sites waiting for their next try, keep their places in the queue meanwhile.
-- Subdomains found first are always served first.
-- Reading batches has not been measured on a large database.
+- robots.txt is requested in the order the subdomains were found, not by turn.
+- Each visit of a domain reads all its subdomains: slow for a domain with a very large number of them.
+- A domain's page waits its time in the queue; its turn is fixed when it enters.
+- Sites counted before the turns existed start at 0, like new ones.
 - A retry that is not due when the run ends waits for the next run.
 
 ## Open

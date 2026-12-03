@@ -11,7 +11,8 @@ pub struct Parameters {
     /// Downloads at once, of all workers together. The queues hold 10 times
     /// as many URLs.
     pub downloads: usize,
-    /// URLs of one domain queued or being downloaded.
+    /// robots.txt addresses of one domain queued or being downloaded. Of its
+    /// pages there is only one.
     pub max_pending_per_domain: usize,
     /// Minimum delay between two requests to a domain.
     pub default_delay_ms: u64,
@@ -29,6 +30,7 @@ pub struct Parameters {
     pub retry_delay_ms: u64,
     /// A page is given up after this many failures.
     pub max_failures: u32,
+    pub share: Share,
     pub weights: Weights,
 }
 
@@ -46,6 +48,26 @@ impl Parameters {
     /// Most URLs the Scheduler holds, queued or being downloaded.
     pub fn queue_limit(&self) -> usize {
         self.downloads * 10
+    }
+}
+
+/// How the sites share the queue, see `LINK_GENERATOR.md`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Share {
+    /// Weight of the delay of a site.
+    pub delay: f64,
+    /// Weight of the time of a request.
+    pub response: f64,
+    /// Weight of the time since the last visit. Keep it small.
+    pub wait: f64,
+    /// Head start of a site that is new or back from having no pages.
+    pub new_bonus_ms: f64,
+}
+
+impl Default for Share {
+    fn default() -> Self {
+        Self { delay: 1.0, response: 1.0, wait: 0.0, new_bonus_ms: 10_000.0 }
     }
 }
 
@@ -82,6 +104,10 @@ pub fn load(path: &str) -> Result<Parameters, Box<dyn Error>> {
     if parameters.max_robots_tries == 0 {
         return Err("max_robots_tries must not be 0".into());
     }
+    let share = &parameters.share;
+    if [share.delay, share.response, share.wait, share.new_bonus_ms].iter().any(|w| *w < 0.0) {
+        return Err("the values of share must not be negative".into());
+    }
     if parameters.weights.aging < 0.0 {
         return Err("aging must not be negative".into());
     }
@@ -112,6 +138,7 @@ pub mod tests {
             max_files_bytes: 1_000_000,
             retry_delay_ms: 1000,
             max_failures: 3,
+            share: Share::default(),
             weights: Weights {
                 aging: 1.0,
                 ..Weights::default()

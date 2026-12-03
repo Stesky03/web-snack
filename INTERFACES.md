@@ -16,7 +16,7 @@ Items marked **(proposed)** are not confirmed. Names and signatures are the inte
 struct Parameters {
     user_agent: String,
     downloads: usize,             // downloads at once, of all workers; the queues hold 10 times as many
-    max_pending_per_domain: usize, // URLs of one domain queued or being downloaded
+    max_pending_per_domain: usize, // robots.txt addresses of one domain queued or being downloaded
     default_delay_ms: u64,
     unavailable_delay_ms: u64, // wait after robots.txt is unavailable
     robots_max_age_ms: u64,    // then robots.txt is requested again
@@ -26,12 +26,19 @@ struct Parameters {
     max_files_bytes: u64,      // the crawl stops when the files folder reaches it
     retry_delay_ms: u64,       // wait after the first failure of a page
     max_failures: u32,         // then the page is given up
+    share: Share,              // how the sites share the queue, see LINK_GENERATOR.md
     weights: Weights,          // see SCORE.md
+}
+struct Share {
+    delay: f64,        // weight of the delay of a site
+    response: f64,     // weight of the time of a request
+    wait: f64,         // weight of the time since the last visit
+    new_bonus_ms: f64, // head start of a new site
 }
 fn load(path: &str) -> Result<Parameters, Box<dyn Error>>
 ```
 
-- **`parameters.rs` guarantees:** every field is present and none is unknown. `user_agent` is not empty, `downloads`, `max_pending_per_domain`, the timeout, body limit, `max_robots_tries` `max_files_bytes` and `robots_max_age_ms` are not 0, and `aging` is not negative. Otherwise loading fails at startup.
+- **`parameters.rs` guarantees:** every field is present and none is unknown. `user_agent` is not empty, `downloads`, `max_pending_per_domain`, the timeout, body limit, `max_robots_tries` `max_files_bytes` and `robots_max_age_ms` are not 0, and `aging` and the values of `share` are not negative. Otherwise loading fails at startup.
 
 ### Seeds (`seed_urls.rs`)
 
@@ -165,8 +172,13 @@ fn add_links(&mut self, links: &[Url]) -> Result<()>
 fn add_page(&mut self, url: &Url, path: &str) -> Result<()>
 fn add_failure(&mut self, url: &Url, result: &str, first: Duration, max: u32) -> Result<()>
 fn longest_delay(&self, name: &str) -> Result<Option<Duration>>
-fn hosts_needing_robots(&self, now, fresh_after, visit: FnMut(host, pending, page) -> Result<bool>) -> Result<()>
-fn hosts_with_pages(&self, now, fresh_after, visit: FnMut(host, pending) -> Result<bool>) -> Result<()>
+fn hosts_needing_robots(&self, now, fresh_after, visit: FnMut(host, page) -> Result<bool>) -> Result<()>
+fn domains_by_turn(&self, worker: usize, visit: FnMut(domain, vruntime) -> Result<bool>) -> Result<()>
+fn hosts_with_pages(&self, domain: i64, now, fresh_after) -> Result<Vec<String>>
+fn park(&mut self, domain: i64) -> Result<()>
+fn charge(&mut self, url: &Url, delay: Duration, elapsed: Duration) -> Result<()>
+fn raise_floor(&mut self, worker: usize, vruntime: f64) -> Result<()>
+fn reset_turns(&mut self) -> Result<()>
 fn waiting_pages(&self, host: &str, now, visit: FnMut(Url) -> bool) -> Result<()>
 fn drop_pages(&mut self, urls: &[Url]) -> Result<()>
 fn add_pending(&mut self, urls: &[Url]) -> Result<()>
@@ -185,6 +197,8 @@ fn files_bytes(&self) -> Result<u64>
 
 **The caller must:**
 
+- set `share` after `open`, or the default weights are used (`Scheduler::new` does it);
+- call `charge` once for each page request that has ended, before `done`;
 - call `insert` only for domains its worker owns. `add_links` accepts any domain;
 - pass host names as `Url::host_str` returns them (lowercase);
 - not fetch pages of a host whose value is `Unavailable`, `DisallowAll` or `Banned`.
@@ -196,8 +210,10 @@ fn files_bytes(&self) -> Result<u64>
 - `insert` saves the download time, and sets `banned` and `ban_reason` when the value is `Banned`.
 - `add_links` keeps known links unchanged. A link without a host is dropped.
 - `add_page` records a success and clears earlier failures. The caller must save the file first.
-- `hosts_needing_robots`, `hosts_with_pages`, `waiting_pages`, `drop_pages`, `add_pending` and `remove_pending` serve the Link-Generator. A `visit` function returns false to stop reading.
-- `reset_pending` and `reset_workers` are called by `main` once, when a crawl starts.
+- `hosts_needing_robots`, `domains_by_turn`, `hosts_with_pages`, `park`, `raise_floor`, `waiting_pages`, `drop_pages`, `add_pending` and `remove_pending` serve the Link-Generator. A `visit` function returns false to stop reading.
+- `reset_pending`, `reset_workers` and `reset_turns` are called by `main` once, in this order, when a crawl starts.
+- `add_links` and `insert` put a parked domain back in line if its robots.txt is usable.
+- `park` changes nothing if the domain has a page to download, even one just added by another worker.
 - `synchronous` is `NORMAL`: a power cut may lose the last writes but never corrupts the database.
 - `add_failure` counts the failure and sets the time of the next try: the wait starts at `first` and doubles each time. From failure `max` on there is no next try. 
 - `longest_delay` is the longest `Crawl-delay` among the subdomains of a domain.
@@ -260,7 +276,7 @@ HashMap<String /* registrable domain */, LastRequest>
 | Data | Writer | Reader |
 |---|---|---|
 | Links to any domain | the worker that found them | the owner's Link-Generator |
-| Stop condition and size of the files (`workers` table) | all workers | all workers |
+| Stop condition, size of the files and floor (`workers` table) | all workers | all workers |
 
 - **Writers guarantee:** a file is on disk before a row points to it.
 - **Readers require:** only complete, committed rows.
@@ -271,7 +287,7 @@ Defined in `src/tables.sql` and `src/workers.sql`, in standard SQL. `create` mak
 
 | Table | One row per | Columns |
 |---|---|---|
-| `domains` | site | `hash`, `name`, `pending`, and the totals `responses`, `errors`, `total_elapsed_ms`, `total_bytes` |
+| `domains` | site | `hash`, `name`, `pending`, `worker`, `vruntime`, `turn`, `last_visit`, and the totals `responses`, `errors`, `total_elapsed_ms`, `total_bytes` |
 | `subdomains` | subdomain | `host`, `domain_hash`, `robots`, `raw`, `delay_ms`, `robots_fetched_at`, `banned`, `ban_reason` |
 | `rules` | `Allow` or `Disallow` entry | `host`, `allow`, `pattern` |
 | `pages` | address | `url`, `host`, `result`, `path`, `failures`, `next_try_at`, `simhash` |

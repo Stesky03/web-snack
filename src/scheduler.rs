@@ -84,7 +84,7 @@ pub struct Scheduler {
     client: Client,
     heap: BinaryHeap<ScoredUrl>,
     /// Downloads in progress.
-    requests: JoinSet<(ScoredUrl, Kind, Outcome)>,
+    requests: JoinSet<(ScoredUrl, Kind, Outcome, Duration)>,
     /// Domains with a download in progress.
     busy: HashSet<String>,
     last_requests: LastRequests,
@@ -99,10 +99,11 @@ pub struct Scheduler {
 impl Scheduler {
     pub fn new(
         parameters: Parameters,
-        database: Database,
+        mut database: Database,
         files: Files,
         links: LinkGenerator,
     ) -> reqwest::Result<Self> {
+        database.share = parameters.share.clone();
         Ok(Self {
             client: request::client(&parameters)?,
             parameters,
@@ -180,8 +181,8 @@ impl Scheduler {
             let wait = self.shortest_wait().unwrap_or(POLL).min(POLL);
             tokio::select! {
                 Some(ended) = self.requests.join_next() => {
-                    let (next, kind, outcome) = ended?;
-                    self.finish(next, kind, outcome).await?;
+                    let (next, kind, outcome, elapsed) = ended?;
+                    self.finish(next, kind, outcome, elapsed).await?;
                 }
                 _ = tokio::time::sleep(wait), if free => {}
             }
@@ -192,8 +193,8 @@ impl Scheduler {
     async fn finish_requests(&mut self) -> Result<(), Box<dyn Error>> {
         println!("worker {}: the files folder is full, stopping", self.links.worker);
         while let Some(ended) = self.requests.join_next().await {
-            let (next, kind, outcome) = ended?;
-            self.finish(next, kind, outcome).await?;
+            let (next, kind, outcome, elapsed) = ended?;
+            self.finish(next, kind, outcome, elapsed).await?;
         }
         Ok(())
     }
@@ -263,8 +264,9 @@ impl Scheduler {
         let client = self.client.clone();
         let limit = self.parameters.max_body_bytes;
         self.requests.spawn(async move {
+            let start = Instant::now();
             let outcome = request::fetch(&client, url, kind, limit).await;
-            (next, kind, outcome)
+            (next, kind, outcome, start.elapsed())
         });
         Ok(true)
     }
@@ -275,6 +277,7 @@ impl Scheduler {
         next: ScoredUrl,
         kind: Kind,
         outcome: Outcome,
+        elapsed: Duration,
     ) -> Result<(), Box<dyn Error>> {
         print(&outcome);
         let host = next.url.host_str().unwrap_or_default().to_owned();
@@ -297,6 +300,9 @@ impl Scheduler {
             }
             Kind::Page => {
                 self.store_page(&next.url, outcome).await?;
+                let last = self.last_requests.get(domain_name(&host));
+                let delay = last.map(|last| last.delay).unwrap_or_default();
+                self.database.charge(&next.url, delay, elapsed)?;
                 self.links.done(&mut self.database, &next.url)?;
             }
         }

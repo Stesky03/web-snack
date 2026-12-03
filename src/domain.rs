@@ -9,7 +9,7 @@ use std::{
 use rusqlite::{Connection, OptionalExtension, Result, Transaction, TransactionBehavior, params};
 use url::Url;
 
-use crate::robots::Robots;
+use crate::{parameters::Share, robots::Robots};
 
 const TABLES: &str = include_str!("tables.sql");
 /// Separate, because it is made anew for every crawl.
@@ -21,10 +21,21 @@ CREATE INDEX IF NOT EXISTS pages_new ON pages (host) WHERE \"result\" IS NULL;
 CREATE INDEX IF NOT EXISTS pages_retry ON pages (host, next_try_at)
     WHERE next_try_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS subdomains_by_domain ON subdomains (domain_hash);
+CREATE INDEX IF NOT EXISTS domains_by_turn ON domains (worker, turn)
+    WHERE turn IS NOT NULL AND pending = 0;
 ";
+
+/// Whether a domain has a page to download, now or later.
+const HAS_PAGES: &str = "EXISTS (SELECT 1 FROM subdomains s
+    WHERE s.domain_hash = domains.hash AND s.robots IN ('found', 'allow_all')
+      AND (EXISTS (SELECT 1 FROM pages p WHERE p.host = s.host AND p.\"result\" IS NULL)
+        OR EXISTS (SELECT 1 FROM pages p WHERE p.host = s.host
+                   AND p.next_try_at IS NOT NULL)))";
 
 pub struct Database {
     connection: Connection,
+    /// How the sites share the queue.
+    pub share: Share,
 }
 
 impl Database {
@@ -42,6 +53,17 @@ impl Database {
             transaction
                 .execute_batch("ALTER TABLE subdomains ADD COLUMN ban_reason VARCHAR(1024)")?;
         }
+        // A database made before the sites took turns gains the columns.
+        if !transaction.column_exists(None, "domains", "vruntime")? {
+            transaction.execute_batch(
+                "ALTER TABLE domains ADD COLUMN worker INTEGER DEFAULT 0 NOT NULL;
+                 ALTER TABLE domains ADD COLUMN vruntime DOUBLE PRECISION DEFAULT 0 NOT NULL;
+                 ALTER TABLE domains ADD COLUMN turn DOUBLE PRECISION;
+                 ALTER TABLE domains ADD COLUMN last_visit BIGINT DEFAULT 0 NOT NULL;",
+            )?;
+            let now = timestamp(SystemTime::now());
+            transaction.execute("UPDATE domains SET last_visit = ?1", [now])?;
+        }
         transaction.execute_batch(INDEXES)?;
         transaction.commit()
     }
@@ -53,7 +75,7 @@ impl Database {
         connection.busy_timeout(Duration::from_secs(30))?;
         // Faster writes: a power cut may lose the last ones, never corrupt.
         connection.pragma_update(None, "synchronous", "NORMAL")?;
-        Ok(Self { connection })
+        Ok(Self { connection, share: Share::default() })
     }
 
     /// The stored robots.txt of `host`; `None` if it was never fetched.
@@ -103,6 +125,7 @@ impl Database {
             Robots::Banned(reason) => Some(reason),
             _ => None,
         };
+        let share = self.share.clone();
         let transaction = self.write()?;
         add_host(&transaction, host)?;
         transaction.execute(
@@ -129,16 +152,37 @@ impl Database {
                 add.execute(params![host, false, pattern])?;
             }
         }
+        give_turn(&transaction, &share, host)?;
         transaction.commit()
     }
 
-    /// Call once when a crawl starts, before any worker.
+    /// Call once when a crawl starts, before any worker. The floor is kept
+    /// from the last crawl, and the domains are shared out again.
     pub fn reset_workers(&mut self, workers: usize) -> Result<()> {
         let transaction = self.write()?;
+        let known = transaction.table_exists(None, "workers")?
+            && transaction.column_exists(None, "workers", "floor")?;
+        let floor: f64 = match known {
+            true => transaction
+                .query_row("SELECT COALESCE(MIN(floor), 0.0) FROM workers", [], |row| row.get(0))?,
+            false => 0.0,
+        };
         transaction.execute_batch("DROP TABLE IF EXISTS workers")?;
         transaction.execute_batch(WORKERS)?;
         for id in 0..workers {
-            transaction.execute("INSERT INTO workers (id) VALUES (?1)", [id as i64])?;
+            transaction.execute(
+                "INSERT INTO workers (id, floor) VALUES (?1, ?2)",
+                params![id as i64, floor],
+            )?;
+        }
+        let domains: Vec<i64> = transaction
+            .prepare("SELECT hash FROM domains")?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_>>()?;
+        for domain in domains {
+            transaction
+                .prepare_cached("UPDATE domains SET worker = ?2 WHERE hash = ?1 AND worker <> ?2")?
+                .execute([domain, (domain as u64 % workers as u64) as i64])?;
         }
         transaction.commit()
     }
@@ -200,14 +244,18 @@ impl Database {
         if links.is_empty() {
             return Ok(());
         }
+        let share = self.share.clone();
         let transaction = self.write()?;
         for url in links {
             let Some(host) = url.host_str() else { continue };
             add_host(&transaction, host)?;
-            transaction.execute(
+            let added = transaction.execute(
                 "INSERT OR IGNORE INTO pages (url, host) VALUES (?1, ?2)",
                 [url.as_str(), host],
             )?;
+            if added > 0 {
+                give_turn(&transaction, &share, host)?;
+            }
         }
         transaction.commit()
     }
@@ -247,63 +295,136 @@ impl Database {
 
     /// Visits each subdomain with waiting pages and a robots.txt that is
     /// missing, unavailable or fetched before `fresh_after`, unless banned.
-    /// `visit` gets the host, the pending count of its domain and the
-    /// address of one waiting page; it returns false to stop.
+    /// `visit` gets the host and the address of one waiting page; it returns
+    /// false to stop.
     pub fn hosts_needing_robots(
         &self,
         now: SystemTime,
         fresh_after: SystemTime,
-        mut visit: impl FnMut(&str, usize, &str) -> Result<bool>,
+        mut visit: impl FnMut(&str, &str) -> Result<bool>,
     ) -> Result<()> {
-        let mut query = self.connection.prepare_cached(&format!(
-            "SELECT s.host, d.pending, COALESCE(
+        let mut query = self.connection.prepare_cached(
+            "SELECT s.host, COALESCE(
                  (SELECT url FROM pages p WHERE p.host = s.host
                   AND p.\"result\" IS NULL LIMIT 1),
                  (SELECT url FROM pages p WHERE p.host = s.host
                   AND p.next_try_at <= ?1 LIMIT 1)) AS page
-             FROM subdomains s CROSS JOIN domains d ON d.hash = s.domain_hash
+             FROM subdomains s
              WHERE s.banned = FALSE AND page IS NOT NULL
                AND (s.robots IS NULL OR s.robots = 'unavailable'
                     OR s.robots_fetched_at <= ?2)
-             ORDER BY s.rowid"
-        ))?;
+             ORDER BY s.rowid",
+        )?;
         let mut rows = query.query(params![timestamp(now), timestamp(fresh_after)])?;
         while let Some(row) = rows.next()? {
-            let (host, page): (String, String) = (row.get(0)?, row.get(2)?);
-            if !visit(&host, row.get(1)?, &page)? {
+            let (host, page): (String, String) = (row.get(0)?, row.get(1)?);
+            if !visit(&host, &page)? {
                 break;
             }
         }
         Ok(())
     }
 
-    /// Visits each subdomain with waiting pages and a usable robots.txt fetched
-    /// after `fresh_after`. `visit` gets the host and the pending count of its
-    /// domain; it returns false to stop.
-    pub fn hosts_with_pages(
+    /// Visits the domains of a worker that may have a page to download and
+    /// have none pending, lowest turn first. `visit` gets the hash and the
+    /// vruntime; it returns false to stop.
+    pub fn domains_by_turn(
         &self,
-        now: SystemTime,
-        fresh_after: SystemTime,
-        mut visit: impl FnMut(&str, usize) -> Result<bool>,
+        worker: usize,
+        mut visit: impl FnMut(i64, f64) -> Result<bool>,
     ) -> Result<()> {
-        let mut query = self.connection.prepare_cached(&format!(
-            "SELECT s.host, d.pending FROM subdomains s
-             CROSS JOIN domains d ON d.hash = s.domain_hash
-             WHERE s.robots IN ('found', 'allow_all') AND s.robots_fetched_at > ?2
-               AND (EXISTS (SELECT 1 FROM pages p WHERE p.host = s.host
-                            AND p.\"result\" IS NULL)
-                    OR EXISTS (SELECT 1 FROM pages p WHERE p.host = s.host
-                               AND p.next_try_at <= ?1))
-             ORDER BY s.rowid"
-        ))?;
-        let mut rows = query.query(params![timestamp(now), timestamp(fresh_after)])?;
+        let mut query = self.connection.prepare_cached(
+            "SELECT hash, vruntime FROM domains
+             WHERE worker = ?1 AND turn IS NOT NULL AND pending = 0 ORDER BY turn",
+        )?;
+        let mut rows = query.query([worker as i64])?;
         while let Some(row) = rows.next()? {
-            let host: String = row.get(0)?;
-            if !visit(&host, row.get(1)?)? {
+            if !visit(row.get(0)?, row.get(1)?)? {
                 break;
             }
         }
         Ok(())
+    }
+
+    /// Subdomains of a domain with waiting pages and a usable robots.txt
+    /// fetched after `fresh_after`: due retries first, then the oldest page.
+    pub fn hosts_with_pages(
+        &self,
+        domain: i64,
+        now: SystemTime,
+        fresh_after: SystemTime,
+    ) -> Result<Vec<String>> {
+        let mut query = self.connection.prepare_cached(
+            "SELECT s.host, CASE
+                 WHEN EXISTS (SELECT 1 FROM pages p WHERE p.host = s.host
+                              AND p.next_try_at <= ?1) THEN 0
+                 ELSE (SELECT MIN(p.rowid) FROM pages p WHERE p.host = s.host
+                       AND p.\"result\" IS NULL) END AS oldest
+             FROM subdomains s
+             WHERE s.domain_hash = ?3 AND s.robots IN ('found', 'allow_all')
+               AND s.robots_fetched_at > ?2 AND oldest IS NOT NULL
+             ORDER BY oldest",
+        )?;
+        query
+            .query_map(params![timestamp(now), timestamp(fresh_after), domain], |row| row.get(0))?
+            .collect()
+    }
+
+    /// Takes the turn from a domain that has no page to download, now or
+    /// later. New links or a new robots.txt give it back.
+    pub fn park(&mut self, domain: i64) -> Result<()> {
+        // Looking first avoids the write lock; the update looks again, because
+        // another worker may have added a link.
+        let idle: bool = self
+            .connection
+            .prepare_cached(&format!("SELECT NOT {HAS_PAGES} FROM domains WHERE hash = ?1"))?
+            .query_row([domain], |row| row.get(0))?;
+        if idle {
+            self.connection.execute(
+                &format!("UPDATE domains SET turn = NULL WHERE hash = ?1 AND NOT {HAS_PAGES}"),
+                [domain],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Adds the cost of a page request to its domain.
+    pub fn charge(&mut self, url: &Url, delay: Duration, elapsed: Duration) -> Result<()> {
+        // A site may ask for any delay; beyond a day the sums lose precision.
+        let delay = delay.min(Duration::from_secs(86_400)).as_secs_f64() * 1000.0;
+        let cost =
+            self.share.delay * delay + self.share.response * elapsed.as_secs_f64() * 1000.0;
+        self.connection.execute(
+            "UPDATE domains SET vruntime = vruntime + ?2, last_visit = ?3,
+             turn = CASE WHEN turn IS NULL THEN NULL ELSE vruntime + ?2 + ?4 * ?3 END
+             WHERE hash = ?1",
+            params![url_domain(url), cost, timestamp(SystemTime::now()), self.share.wait],
+        )?;
+        Ok(())
+    }
+
+    /// The worker has picked a domain with this vruntime.
+    pub fn raise_floor(&mut self, worker: usize, vruntime: f64) -> Result<()> {
+        self.connection.execute(
+            "UPDATE workers SET floor = ?2 WHERE id = ?1 AND floor < ?2",
+            params![worker as i64, vruntime],
+        )?;
+        Ok(())
+    }
+
+    /// Call once when a crawl starts, after `reset_workers`: the weights may
+    /// have changed.
+    pub fn reset_turns(&mut self) -> Result<()> {
+        let share = self.share.clone();
+        let transaction = self.write()?;
+        transaction.execute(
+            &format!(
+                "UPDATE domains SET turn =
+                 CASE WHEN {HAS_PAGES} THEN vruntime + ?1 * last_visit END"
+            ),
+            [share.wait],
+        )?;
+        transaction.commit()
     }
 
     /// Visits the waiting pages of a subdomain: due retries first, then new
@@ -346,7 +467,7 @@ impl Database {
         transaction.commit()
     }
 
-    /// Counts URLs taken by the Link-Generator, on their domains.
+    /// Counts pages taken by the Link-Generator, on their domains.
     pub fn add_pending(&mut self, urls: &[Url]) -> Result<()> {
         if urls.is_empty() {
             return Ok(());
@@ -361,7 +482,7 @@ impl Database {
         transaction.commit()
     }
 
-    /// Uncounts a URL that is done.
+    /// Uncounts a page that is done.
     pub fn remove_pending(&mut self, url: &Url) -> Result<()> {
         self.connection.execute(
             "UPDATE domains SET pending = pending - 1 WHERE hash = ?1 AND pending > 0",
@@ -427,14 +548,43 @@ fn add_host(transaction: &Transaction, host: &str) -> Result<()> {
     let name = domain_name(host);
     // SQLite integers are signed: same 64 bits, read back with `as u64`.
     let hash = hash(name) as i64;
-    transaction.execute(
-        "INSERT OR IGNORE INTO domains (hash, name) VALUES (?1, ?2)",
-        params![hash, name],
-    )?;
+    let known = transaction
+        .prepare_cached("SELECT 1 FROM domains WHERE hash = ?1")?
+        .exists([hash])?;
+    if !known {
+        let workers: i64 =
+            transaction.query_row("SELECT COUNT(*) FROM workers", [], |row| row.get(0))?;
+        let worker = hash as u64 % workers.max(1) as u64;
+        transaction.execute(
+            "INSERT INTO domains (hash, name, worker, last_visit) VALUES (?1, ?2, ?3, ?4)",
+            params![hash, name, worker as i64, timestamp(SystemTime::now())],
+        )?;
+    }
     transaction.execute(
         "INSERT OR IGNORE INTO subdomains (host, domain_hash) VALUES (?1, ?2)",
         params![host, hash],
     )?;
+    Ok(())
+}
+
+/// Puts the domain of `host` back in line if its robots.txt is usable. It
+/// starts a little before the others, however long it was away.
+fn give_turn(transaction: &Transaction, share: &Share, host: &str) -> Result<()> {
+    let start = "MAX(vruntime, COALESCE(
+        (SELECT floor FROM workers WHERE id = domains.worker), 0.0) - ?2)";
+    transaction
+        .prepare_cached(&format!(
+            "UPDATE domains SET vruntime = {start}, turn = {start} + ?3 * last_visit
+             WHERE hash = ?1 AND turn IS NULL
+               AND EXISTS (SELECT 1 FROM subdomains s WHERE s.host = ?4
+                           AND s.robots IN ('found', 'allow_all'))"
+        ))?
+        .execute(params![
+            hash(domain_name(host)) as i64,
+            share.new_bonus_ms,
+            share.wait,
+            host
+        ])?;
     Ok(())
 }
 

@@ -30,7 +30,7 @@ pub struct LinkGenerator {
     robots_max_age: Duration,
     /// Most URLs in `pending`.
     queue_limit: usize,
-    /// Most URLs in `pending` of one domain.
+    /// Most robots.txt addresses in `pending` of one domain.
     max_pending_per_domain: usize,
 }
 
@@ -67,8 +67,8 @@ impl LinkGenerator {
         database.add_links(&links)
     }
 
-    /// URLs to fill the Scheduler's queue, at most `max_pending_per_domain` for
-    /// each domain. A site whose robots.txt is missing or expired gets only its
+    /// URLs to fill the Scheduler's queue, at most one page of each domain,
+    /// lowest turn first. A site whose robots.txt is missing or expired gets only its
     /// robots.txt; its pages stay saved.
     pub fn next_batch(&mut self, database: &mut Database) -> rusqlite::Result<Vec<Url>> {
         let room = self.queue_limit.saturating_sub(self.pending.len());
@@ -79,69 +79,102 @@ impl LinkGenerator {
         let fresh_after = now.checked_sub(self.robots_max_age).unwrap_or(std::time::UNIX_EPOCH);
 
         let mut batch = Vec::new();
-        let mut refused = Vec::new();
-        // Taken in this batch, so not yet counted as pending in the database.
-        let mut taken: HashMap<String, usize> = HashMap::new();
 
         // New sites may fill only half of the queue, or no page would get in.
-        let robots_queued = self.pending.iter().filter(|url| is_robots(url)).count();
-        let robots_room = (self.queue_limit / 2).saturating_sub(robots_queued).min(room);
+        let mut robots_queued: HashMap<String, usize> = HashMap::new();
+        for url in self.pending.iter().filter(|url| is_robots(url)) {
+            let domain = domain_name(url.host_str().unwrap_or_default()).to_owned();
+            *robots_queued.entry(domain).or_default() += 1;
+        }
+        let queued: usize = robots_queued.values().sum();
+        let robots_room = (self.queue_limit / 2).saturating_sub(queued).min(room);
         if robots_room > 0 {
-            database.hosts_needing_robots(now, fresh_after, |host, pending, page| {
+            database.hosts_needing_robots(now, fresh_after, |host, page| {
                 if !self.owns(host) {
                     return Ok(true);
                 }
-                let taken = taken.entry(domain_name(host).to_owned()).or_default();
+                let queued = robots_queued.entry(domain_name(host).to_owned()).or_default();
                 let url = Url::parse(page).and_then(|page| page.join("/robots.txt"));
                 if let Ok(url) = url
-                    && pending + *taken < self.max_pending_per_domain
+                    && *queued < self.max_pending_per_domain
                     && !self.pending.contains(&url)
                     && !self.given_up.contains(&url)
                     && !self.blacklisted(&url)
                 {
-                    *taken += 1;
+                    *queued += 1;
                     batch.push(url);
                 }
                 Ok(batch.len() < robots_room)
             })?;
         }
 
-        if batch.len() < room {
-            database.hosts_with_pages(now, fresh_after, |host, pending| {
-                if !self.owns(host) {
-                    return Ok(true);
-                }
-                let taken = taken.entry(domain_name(host).to_owned()).or_default();
-                if pending + *taken >= self.max_pending_per_domain {
-                    return Ok(true);
-                }
-                let robots = database.get(host)?;
-                database.waiting_pages(host, now, |url| {
-                    if self.pending.contains(&url) {
-                        return true;
+        // One page of each site, the site that has used the least time first.
+        let mut pages = Vec::new();
+        let mut refused = Vec::new();
+        let mut empty = Vec::new();
+        let mut floor: Option<f64> = None;
+        let room = room - batch.len();
+        if room > 0 {
+            database.domains_by_turn(self.worker, |domain, vruntime| {
+                match self.next_page(database, domain, now, fresh_after, &mut refused)? {
+                    Some(url) => {
+                        pages.push(url);
+                        floor = Some(floor.unwrap_or(vruntime).max(vruntime));
                     }
-                    if self.blacklisted(&url) || !permits(robots.as_ref(), &url) {
-                        refused.push(url);
-                        return true;
-                    }
-                    batch.push(url);
-                    *taken += 1;
-                    pending + *taken < self.max_pending_per_domain && batch.len() < room
-                })?;
-                Ok(batch.len() < room)
+                    None => empty.push(domain),
+                }
+                Ok(pages.len() < room)
             })?;
         }
 
         database.drop_pages(&refused)?;
-        database.add_pending(&batch)?;
+        for domain in empty {
+            database.park(domain)?;
+        }
+        database.add_pending(&pages)?;
+        if let Some(floor) = floor {
+            database.raise_floor(self.worker, floor)?;
+        }
+        batch.extend(pages);
         self.pending.extend(batch.iter().cloned());
         Ok(batch)
+    }
+
+    /// The page of a domain to download next. The pages its robots.txt does
+    /// not permit are added to `refused`.
+    fn next_page(
+        &self,
+        database: &Database,
+        domain: i64,
+        now: SystemTime,
+        fresh_after: SystemTime,
+        refused: &mut Vec<Url>,
+    ) -> rusqlite::Result<Option<Url>> {
+        for host in database.hosts_with_pages(domain, now, fresh_after)? {
+            let robots = database.get(&host)?;
+            let mut page = None;
+            database.waiting_pages(&host, now, |url| {
+                if self.pending.contains(&url) {
+                    return true;
+                }
+                if self.blacklisted(&url) || !permits(robots.as_ref(), &url) {
+                    refused.push(url);
+                    return true;
+                }
+                page = Some(url);
+                false
+            })?;
+            if page.is_some() {
+                return Ok(page);
+            }
+        }
+        Ok(None)
     }
 
     /// The work on `url` has ended, in success or failure.
     pub fn done(&mut self, database: &mut Database, url: &Url) -> rusqlite::Result<()> {
         // A URL that was not sent by `next_batch` was never counted.
-        if self.pending.remove(url) {
+        if self.pending.remove(url) && !is_robots(url) {
             database.remove_pending(url)?;
         }
         Ok(())
@@ -382,7 +415,10 @@ mod tests {
         let robots_url = url("http://a.com/robots.txt");
         generator.done(&mut database, &robots_url).unwrap();
         let sent = batch(&mut generator, &mut database);
-        assert_eq!(sent, ["http://a.com/x", "http://a.com/z"]);
+        assert_eq!(sent, ["http://a.com/x"]);
+        database.add_page(&url("http://a.com/x"), "p").unwrap();
+        generator.done(&mut database, &url("http://a.com/x")).unwrap();
+        assert_eq!(batch(&mut generator, &mut database), ["http://a.com/z"]);
         assert_eq!(database.result("http://a.com/private/y").as_deref(), Some("dropped"));
         assert!(batch(&mut generator, &mut database).is_empty());
     }
@@ -391,37 +427,168 @@ mod tests {
         (0..n).rev().map(|i| url(&format!("http://{host}/{i}"))).collect()
     }
 
-    #[test]
-    fn at_most_ten_per_domain_oldest_first() {
-        let (_file, mut database) = database("per-domain");
-        let mut generator = generator();
-        let links = pages("a.com", 25);
-        generator.record(&mut database, &links).unwrap();
-        database.insert("a.com", &Robots::AllowAll, SystemTime::now()).unwrap();
+    /// Ends the visit of a page that took `seconds`.
+    fn visit(generator: &mut LinkGenerator, database: &mut Database, page: &Url, seconds: u64) {
+        database.add_page(page, "p").unwrap();
+        database.charge(page, Duration::ZERO, Duration::from_secs(seconds)).unwrap();
+        generator.done(database, page).unwrap();
+    }
 
-        assert_eq!(generator.next_batch(&mut database).unwrap(), links[..10]);
-        assert_eq!(database.pending("a.com"), 10);
-        assert!(generator.next_batch(&mut database).unwrap().is_empty());
+    fn site(database: &mut Database, host: &str, n: usize) {
+        generator().record(database, &pages(host, n)).unwrap();
+        database.insert(host, &Robots::AllowAll, SystemTime::now()).unwrap();
+    }
 
-        for done in &links[..3] {
-            database.add_page(done, "p").unwrap();
-            generator.done(&mut database, done).unwrap();
-        }
-        assert_eq!(database.pending("a.com"), 7);
-        assert_eq!(generator.next_batch(&mut database).unwrap(), links[10..13]);
+    /// Visits one page at a time and returns the hosts. `seconds` is the time
+    /// of a request to "slow.com"; the others take one second.
+    fn visits(database: &mut Database, n: usize, seconds: u64) -> Vec<String> {
+        let mut generator = generator_for(10, 10);
+        generator.queue_limit = 1;
+        (0..n)
+            .map(|_| {
+                let page = generator.next_batch(database).unwrap().remove(0);
+                let host = page.host_str().unwrap().to_owned();
+                let seconds = if host == "slow.com" { seconds } else { 1 };
+                visit(&mut generator, database, &page, seconds);
+                host
+            })
+            .collect()
+    }
+
+    fn times(hosts: &[String], host: &str) -> usize {
+        hosts.iter().filter(|other| *other == host).count()
     }
 
     #[test]
-    fn subdomains_share_the_limit_of_their_domain() {
-        let (_file, mut database) = database("shared-limit");
+    fn one_page_per_domain_oldest_first() {
+        let (_file, mut database) = database("per-domain");
         let mut generator = generator();
-        for host in ["x.a.com", "y.a.com", "b.com"] {
-            generator.record(&mut database, &pages(host, 8)).unwrap();
-            database.insert(host, &Robots::AllowAll, SystemTime::now()).unwrap();
+        let links = pages("a.com", 3);
+        site(&mut database, "a.com", 3);
+        site(&mut database, "x.b.com", 2);
+        site(&mut database, "y.b.com", 2);
+        let sent = generator.next_batch(&mut database).unwrap();
+        assert_eq!(sent, [links[0].clone(), url("http://x.b.com/1")]);
+        assert_eq!(database.pending("b.com"), 1);
+        assert!(generator.next_batch(&mut database).unwrap().is_empty());
+        visit(&mut generator, &mut database, &links[0], 1);
+        assert_eq!(generator.next_batch(&mut database).unwrap(), links[1..2]);
+    }
+
+    #[test]
+    fn sites_take_turns_however_many_pages_they_have() {
+        let (_file, mut database) = database("turns");
+        for (host, n) in [("a.com", 50), ("b.com", 5), ("c.com", 5)] {
+            site(&mut database, host, n);
         }
-        generator.next_batch(&mut database).unwrap();
-        assert_eq!(database.pending("a.com"), 10);
-        assert_eq!(database.pending("b.com"), 8);
+        let hosts = visits(&mut database, 15, 1);
+        assert_eq!(["a.com", "b.com", "c.com"].map(|host| times(&hosts, host)), [5, 5, 5]);
+    }
+
+    #[test]
+    fn slow_site_gets_fewer_visits() {
+        let (_file, mut database) = database("slow");
+        site(&mut database, "slow.com", 60);
+        site(&mut database, "fast.com", 60);
+        let hosts = visits(&mut database, 44, 10);
+        assert_eq!(times(&hosts, "slow.com"), 4);
+    }
+
+    #[test]
+    fn new_site_gets_a_limited_head_start() {
+        let (_file, mut database) = database("head-start");
+        site(&mut database, "old.com", 200);
+        visits(&mut database, 100, 1);
+        site(&mut database, "new.com", 100);
+        let hosts = visits(&mut database, 40, 1);
+        let first = hosts.iter().take_while(|host| *host == "new.com").count();
+        // 10 seconds of bonus.
+        assert!((9..=11).contains(&first), "{first}");
+        assert!(times(&hosts, "old.com") >= 14);
+    }
+
+    #[test]
+    fn idle_site_returns_without_saved_up_time() {
+        let (_file, mut database) = database("idle");
+        site(&mut database, "idle.com", 1);
+        site(&mut database, "old.com", 300);
+        visits(&mut database, 150, 1);
+        generator().record(&mut database, &[url("http://idle.com/new")]).unwrap();
+        site(&mut database, "idle.com", 100);
+        let hosts = visits(&mut database, 30, 1);
+        assert!(times(&hosts, "old.com") >= 9);
+        assert!(times(&hosts, "idle.com") >= 10);
+    }
+
+    #[test]
+    fn waiting_time_counts_with_its_weight() {
+        let (_file, mut database) = database("wait");
+        database.share.wait = 1e6;
+        site(&mut database, "slow.com", 10);
+        site(&mut database, "b.com", 10);
+        let mut hosts = Vec::new();
+        for _ in 0..6 {
+            hosts.extend(visits(&mut database, 1, 10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Round-robin: the cost no longer matters.
+        assert_eq!(times(&hosts, "slow.com"), 3);
+    }
+
+    #[test]
+    fn turns_survive_a_restart() {
+        let (_file, mut database) = database("restart");
+        site(&mut database, "slow.com", 20);
+        site(&mut database, "b.com", 20);
+        visits(&mut database, 2, 10);
+        database.reset_pending().unwrap();
+        database.reset_workers(1).unwrap();
+        database.reset_turns().unwrap();
+        assert_eq!(visits(&mut database, 5, 10), ["b.com"; 5]);
+    }
+
+    #[test]
+    fn site_with_only_forbidden_pages_is_parked() {
+        let (_file, mut database) = database("parked");
+        generator().record(&mut database, &pages("a.com", 3)).unwrap();
+        let robots = found(&[], &["/0", "/1", "/2"]);
+        database.insert("a.com", &robots, SystemTime::now()).unwrap();
+        let in_line = |database: &Database| {
+            let mut n = 0;
+            database.domains_by_turn(0, |_, _| { n += 1; Ok(true) }).unwrap();
+            n
+        };
+        assert_eq!(in_line(&database), 1);
+        assert!(batch(&mut generator(), &mut database).is_empty());
+        assert_eq!(in_line(&database), 0);
+        generator().record(&mut database, &[url("http://a.com/new")]).unwrap();
+        assert_eq!(batch(&mut generator(), &mut database), ["http://a.com/new"]);
+    }
+
+    #[test]
+    fn site_waiting_for_a_retry_is_not_parked() {
+        let (_file, mut database) = database("retry-parked");
+        database.insert("a.com", &Robots::AllowAll, SystemTime::now()).unwrap();
+        let page = url("http://a.com/x");
+        let soon = Duration::from_millis(100);
+        database.add_failure(&page, "network_error", soon, 5).unwrap();
+        assert!(batch(&mut generator(), &mut database).is_empty());
+        std::thread::sleep(soon * 2);
+        assert_eq!(batch(&mut generator(), &mut database), ["http://a.com/x"]);
+    }
+
+    #[test]
+    fn robots_of_one_domain_are_limited_and_leave_room_for_its_pages() {
+        let (_file, mut database) = database("many-hosts");
+        let mut generator = generator();
+        site(&mut database, "www.a.com", 1);
+        for i in 0..25 {
+            generator.record(&mut database, &pages(&format!("s{i}.a.com"), 1)).unwrap();
+        }
+        let sent = generator.next_batch(&mut database).unwrap();
+        assert_eq!(sent.iter().filter(|url| is_robots(url)).count(), 10);
+        assert_eq!(sent.iter().filter(|url| !is_robots(url)).count(), 1);
+        assert!(generator.next_batch(&mut database).unwrap().is_empty());
     }
 
     #[test]
@@ -436,8 +603,9 @@ mod tests {
             database.insert(host, &Robots::AllowAll, SystemTime::now()).unwrap();
         }
         let batch = generator.next_batch(&mut database).unwrap();
-        assert_eq!(batch.len(), 20);
+        assert_eq!(batch.len(), 12);
         assert_eq!(batch.iter().filter(|url| is_robots(url)).count(), 10);
+        assert_eq!(batch.iter().filter(|url| !is_robots(url)).count(), 2);
         assert!(generator.next_batch(&mut database).unwrap().is_empty());
     }
 

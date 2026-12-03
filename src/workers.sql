@@ -6,9 +6,11 @@
 -- equal to that sum: nobody has worked since everybody looked.
 -- "files_bytes" is the size of the files it saved; that of worker 0 includes
 -- the files already there when the crawl started.
+-- "floor" is the highest vruntime of the sites it has picked.
 CREATE TABLE workers (
     id INTEGER NOT NULL PRIMARY KEY,
     finished BIGINT DEFAULT 0 NOT NULL,
     seen BIGINT,
-    files_bytes BIGINT DEFAULT 0 NOT NULL
+    files_bytes BIGINT DEFAULT 0 NOT NULL,
+    floor DOUBLE PRECISION DEFAULT 0 NOT NULL
 );

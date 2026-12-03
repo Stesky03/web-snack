@@ -31,8 +31,10 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     Database::create(DATABASE)?;
     let mut database = Database::open(DATABASE)?;
+    database.share = parameters.share.clone();
     database.reset_pending()?;
     database.reset_workers(workers)?;
+    database.reset_turns()?;
     database.add_files_bytes(0, Files::new(FILES).size()?)?;
     link_generator(&parameters, 0, workers)?.record(&mut database, &seeds)?;
 

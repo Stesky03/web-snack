@@ -11,6 +11,12 @@
   "max_files_bytes": 100000000000,
   "retry_delay_ms": 600000,
   "max_failures": 5,
+  "share": {
+    "delay": 1.0,
+    "response": 1.0,
+    "wait": 0.0,
+    "new_bonus_ms": 10000
+  },
   "weights": {
     "delay": 0.0,
     "path_length": 0.0,
