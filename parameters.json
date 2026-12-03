@@ -1,0 +1,18 @@
+{
+  "user_agent": "web-snack/0.1",
+  "default_delay_ms": 1000,
+  "unavailable_delay_ms": 600000,
+  "max_robots_tries": 3,
+  "timeout_ms": 10000,
+  "max_body_bytes": 2000000,
+  "retry_delay_ms": 600000,
+  "max_failures": 5,
+  "weights": {
+    "delay": 0.0,
+    "path_length": 0.0,
+    "aging": 1.0,
+    "serve_time": 0.0,
+    "errors": 0.0,
+    "content_size": 0.0
+  }
+}

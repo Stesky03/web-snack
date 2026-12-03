@@ -1,0 +1,426 @@
+//! Score-based Scheduler of one worker. One request at a time.
+
+use std::{
+    cmp::Ordering,
+    collections::{BinaryHeap, HashMap},
+    error::Error,
+    time::{Duration, Instant, SystemTime},
+};
+
+use reqwest::Client;
+use url::Url;
+
+use crate::{
+    domain::{Database, domain_name},
+    files::Files,
+    last_request::{LastRequest, LastRequests},
+    parameters::{Parameters, Weights},
+    request::{self, Kind, Outcome, Reason},
+    robots::{self, Robots},
+};
+
+/// The score terms of a URL, see `SCORE.md`. Only `enqueued` is filled and
+/// used so far, so the order is first in, first out.
+#[derive(Debug, Default)]
+pub struct Score {
+    pub delay: f64,
+    pub path_length: f64,
+    /// Seconds from the start of the run to the moment the URL was added.
+    pub enqueued: f64,
+    pub serve_time: f64,
+    pub errors: f64,
+    pub content_size: f64,
+}
+
+impl Score {
+    /// Waiting time grows equally for every URL, so this never needs updating.
+    fn key(&self, weights: &Weights) -> f64 {
+        -weights.aging * self.enqueued
+    }
+}
+
+/// A URL in the heap: highest key first, then the one added first.
+#[derive(Debug)]
+pub struct ScoredUrl {
+    pub key: f64,
+    /// Counts the URLs added before this one.
+    pub order: u64,
+    pub url: Url,
+}
+
+impl Ord for ScoredUrl {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let by_key = self.key.total_cmp(&other.key);
+        by_key.then(other.order.cmp(&self.order))
+    }
+}
+
+impl PartialOrd for ScoredUrl {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for ScoredUrl {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for ScoredUrl {}
+
+pub struct Scheduler {
+    parameters: Parameters,
+    database: Database,
+    files: Files,
+    client: Client,
+    heap: BinaryHeap<ScoredUrl>,
+    last_requests: LastRequests,
+    /// Hosts whose robots.txt was unavailable, keyed by full host name.
+    unavailable: LastRequests,
+    /// Unavailable answers in a row, keyed by full host name.
+    robots_tries: HashMap<String, u32>,
+    start: Instant,
+    added: u64,
+}
+
+impl Scheduler {
+    pub fn new(
+        parameters: Parameters,
+        database: Database,
+        files: Files,
+    ) -> reqwest::Result<Self> {
+        Ok(Self {
+            client: request::client(&parameters)?,
+            parameters,
+            database,
+            files,
+            heap: BinaryHeap::new(),
+            last_requests: LastRequests::new(),
+            unavailable: LastRequests::new(),
+            robots_tries: HashMap::new(),
+            start: Instant::now(),
+            added: 0,
+        })
+    }
+
+    pub fn add(&mut self, url: Url) {
+        let score = Score {
+            enqueued: self.start.elapsed().as_secs_f64(),
+            ..Score::default()
+        };
+        self.heap.push(ScoredUrl {
+            key: score.key(&self.parameters.weights),
+            order: self.added,
+            url,
+        });
+        self.added += 1;
+    }
+
+    /// Works until no URL is left.
+    pub async fn run(&mut self) -> Result<(), Box<dyn Error>> {
+        loop {
+            if let Some(next) = self.pop_ready() {
+                self.process(next).await?;
+            } else if let Some(wait) = self.shortest_wait() {
+                tokio::time::sleep(wait).await;
+            } else {
+                return Ok(());
+            }
+        }
+    }
+
+    /// The best URL that may be requested now. The others stay in the heap.
+    fn pop_ready(&mut self) -> Option<ScoredUrl> {
+        let mut waiting = Vec::new();
+        let mut ready = None;
+        while let Some(next) = self.heap.pop() {
+            if self.wait(&next.url).is_zero() {
+                ready = Some(next);
+                break;
+            }
+            waiting.push(next);
+        }
+        self.heap.extend(waiting);
+        ready
+    }
+
+    fn shortest_wait(&self) -> Option<Duration> {
+        self.heap.iter().map(|next| self.wait(&next.url)).min()
+    }
+
+    /// How long until `url` may be requested.
+    fn wait(&self, url: &Url) -> Duration {
+        let host = url.host_str().unwrap_or_default();
+        let remaining = |last: &LastRequest| last.delay.saturating_sub(last.at.elapsed());
+        let domain = self.last_requests.get(domain_name(host)).map(remaining);
+        let host = self.unavailable.get(host).map(remaining);
+        domain.max(host).unwrap_or_default()
+    }
+
+    async fn process(&mut self, next: ScoredUrl) -> Result<(), Box<dyn Error>> {
+        let Some(host) = next.url.host_str().map(str::to_owned) else {
+            return Ok(());
+        };
+        if self.gave_up(&host) {
+            return Ok(());
+        }
+        match self.database.get(&host)? {
+            None | Some(Robots::Unavailable) => {
+                self.request_robots(&next.url, &host).await?;
+                if !self.gave_up(&host) {
+                    self.heap.push(next);
+                }
+            }
+            Some(Robots::Found { .. } | Robots::AllowAll) => {
+                self.request_page(next.url, &host).await?;
+            }
+            Some(Robots::DisallowAll | Robots::Banned) => {}
+        }
+        Ok(())
+    }
+
+    async fn request_robots(&mut self, page: &Url, host: &str) -> Result<(), Box<dyn Error>> {
+        let outcome = self.fetch(page.join("/robots.txt")?, Kind::Robots).await;
+        if let Some(link) = robots::redirect_target(&outcome) {
+            self.database.add_links(&[link])?;
+        }
+        let robots = robots::from_outcome(outcome, &self.parameters.user_agent);
+        self.database.insert(host, &robots, SystemTime::now())?;
+
+        if robots == Robots::Unavailable {
+            let delay = Duration::from_millis(self.parameters.unavailable_delay_ms);
+            let at = Instant::now();
+            *self.robots_tries.entry(host.to_owned()).or_default() += 1;
+            self.unavailable.insert(host.to_owned(), LastRequest { at, delay });
+        } else {
+            self.robots_tries.remove(host);
+        }
+        if robots != Robots::Unavailable || self.gave_up(host) {
+            self.unavailable.remove(host);
+        }
+        self.update_last_request(host)
+    }
+
+    /// Whether robots.txt was unavailable too many times in this run.
+    fn gave_up(&self, host: &str) -> bool {
+        let tries = self.robots_tries.get(host).copied().unwrap_or_default();
+        tries >= self.parameters.max_robots_tries
+    }
+
+    async fn request_page(&mut self, url: Url, host: &str) -> Result<(), Box<dyn Error>> {
+        let outcome = self.fetch(url.clone(), Kind::Page).await;
+        match outcome {
+            // Parser and Analyzer are not written yet.
+            Outcome::Ok(content, _) => {
+                // The file first: a row must never point at nothing.
+                let path = self.files.save(&url, &content)?;
+                self.database.add_page(&url, &path.to_string_lossy())?;
+            }
+            Outcome::RequestFailure(metadata, reason) => {
+                if matches!(metadata.status, 301 | 302 | 303 | 307 | 308) {
+                    self.database.add_links(&[metadata.final_url])?;
+                }
+                let may_go_away = matches!(metadata.status, 429 | 500..=599);
+                let retry = reason == Reason::Status && may_go_away;
+                self.save_failure(&url, "request_failure", retry)?;
+            }
+            Outcome::NetworkError(_) => self.save_failure(&url, "network_error", true)?,
+        }
+        self.update_last_request(host)
+    }
+
+    fn save_failure(&mut self, url: &Url, result: &str, retry: bool) -> rusqlite::Result<()> {
+        let first = Duration::from_millis(self.parameters.retry_delay_ms);
+        let max = if retry { self.parameters.max_failures } else { 0 };
+        self.database.add_failure(url, result, first, max)
+    }
+
+    async fn fetch(&self, url: Url, kind: Kind) -> Outcome {
+        let limit = self.parameters.max_body_bytes;
+        let outcome = request::fetch(&self.client, url.clone(), kind, limit).await;
+        match &outcome {
+            Outcome::Ok(_, metadata) => println!("{url}: ok, {} bytes", metadata.bytes),
+            Outcome::RequestFailure(metadata, reason) => {
+                println!("{url}: {} {reason:?}", metadata.status);
+            }
+            Outcome::NetworkError(error) => println!("{url}: network error {:?}", error.kind),
+        }
+        outcome
+    }
+
+    /// Starts the delay of the domain: the longest one its subdomains ask for.
+    fn update_last_request(&mut self, host: &str) -> Result<(), Box<dyn Error>> {
+        let domain = domain_name(host);
+        let default = Duration::from_millis(self.parameters.default_delay_ms);
+        let asked = self.database.longest_delay(domain)?.unwrap_or_default();
+        let last = LastRequest {
+            at: Instant::now(),
+            delay: asked.max(default),
+        };
+        self.last_requests.insert(domain.to_owned(), last);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::mpsc,
+        thread,
+    };
+
+    use super::*;
+    use crate::{
+        domain::tests::TestFile, files::tests::TestFolder, parameters::tests::small,
+    };
+
+    /// A server on this machine. Answers each request with `reply(path)` and
+    /// reports the path and the time of the request.
+    fn server(reply: fn(&str) -> &'static str) -> (String, mpsc::Receiver<(String, Instant)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut buffer = [0; 2048];
+                let n = stream.read(&mut buffer).unwrap();
+                let text = String::from_utf8_lossy(&buffer[..n]).into_owned();
+                let path = text.split(' ').nth(1).unwrap_or_default().to_owned();
+                let _ = stream.write_all(reply(&path).as_bytes());
+                if sender.send((path, Instant::now())).is_err() {
+                    break;
+                }
+            }
+        });
+        (base, receiver)
+    }
+
+    async fn crawl(
+        name: &str,
+        paths: &[&str],
+        reply: fn(&str) -> &'static str,
+    ) -> ((TestFile, TestFolder), Vec<(String, Instant)>) {
+        let file = TestFile::new(name);
+        let folder = TestFolder::new(name);
+        let (base, requests) = server(reply);
+        let database = Database::open(&file.0).unwrap();
+        let mut scheduler = Scheduler::new(small(), database, Files::new(&folder.0)).unwrap();
+        for path in paths {
+            scheduler.add(Url::parse(&format!("{base}{path}")).unwrap());
+        }
+        scheduler.run().await.unwrap();
+        ((file, folder), requests.try_iter().collect())
+    }
+
+    fn paths(requests: &[(String, Instant)]) -> Vec<&str> {
+        requests.iter().map(|(path, _)| path.as_str()).collect()
+    }
+
+    const PAGE: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\nhi";
+    const NOT_FOUND: &str = "HTTP/1.1 404 No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const BROKEN: &str = "HTTP/1.1 503 No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    #[tokio::test]
+    async fn robots_first_then_pages_in_order_with_the_delay() {
+        let (_file, requests) = crawl("order", &["/c", "/a", "/b"], |path| match path {
+            "/robots.txt" => NOT_FOUND,
+            _ => PAGE,
+        })
+        .await;
+        assert_eq!(paths(&requests), ["/robots.txt", "/c", "/a", "/b"]);
+        for pair in requests.windows(2) {
+            assert!(pair[1].1 - pair[0].1 >= Duration::from_millis(50));
+        }
+    }
+
+    #[tokio::test]
+    async fn pages_are_saved_and_recorded() {
+        let ((file, folder), _) = crawl("saved", &["/a", "/b"], |path| match path {
+            "/robots.txt" => NOT_FOUND,
+            _ => PAGE,
+        })
+        .await;
+        let saved = Database::open(&file.0).unwrap().saved();
+        assert_eq!(saved.len(), 2);
+        for (_, path) in saved {
+            let content = Files::new(&folder.0).load(path.as_ref()).unwrap();
+            assert_eq!(content.html, "hi");
+        }
+    }
+
+    #[tokio::test]
+    async fn crawl_delay_is_respected() {
+        // 22 bytes of rules would pass the 10-byte limit of `small`.
+        let file = TestFile::new("crawl-delay");
+        let folder = TestFolder::new("crawl-delay");
+        let (base, requests) = server(|path| match path {
+            "/robots.txt" => {
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nUser-agent: *\nCrawl-delay: 0.3"
+            }
+            _ => PAGE,
+        });
+        let mut parameters = small();
+        parameters.max_body_bytes = 100;
+        let database = Database::open(&file.0).unwrap();
+        let mut scheduler = Scheduler::new(parameters, database, Files::new(&folder.0)).unwrap();
+        scheduler.add(Url::parse(&base).unwrap());
+        scheduler.run().await.unwrap();
+        let requests: Vec<_> = requests.try_iter().collect();
+        assert_eq!(paths(&requests), ["/robots.txt", "/"]);
+        assert!(requests[1].1 - requests[0].1 >= Duration::from_millis(300));
+    }
+
+    #[tokio::test]
+    async fn banned_site_is_dropped() {
+        // robots.txt with the wrong type.
+        let (_file, requests) = crawl("banned", &["/a", "/b"], |_| PAGE).await;
+        assert_eq!(paths(&requests), ["/robots.txt"]);
+    }
+
+    #[tokio::test]
+    async fn unavailable_robots_is_asked_again_later() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static ASKED: AtomicBool = AtomicBool::new(false);
+        let (_file, requests) = crawl("unavailable", &["/a"], |path| match path {
+            "/robots.txt" if !ASKED.swap(true, Ordering::Relaxed) => BROKEN,
+            "/robots.txt" => NOT_FOUND,
+            _ => PAGE,
+        })
+        .await;
+        assert_eq!(paths(&requests), ["/robots.txt", "/robots.txt", "/a"]);
+        assert!(requests[1].1 - requests[0].1 >= Duration::from_millis(200));
+    }
+
+    #[tokio::test]
+    async fn dead_site_is_given_up_after_three_tries() {
+        let (_file, requests) = crawl("dead", &["/a", "/b"], |_| BROKEN).await;
+        assert_eq!(paths(&requests), ["/robots.txt"; 3]);
+    }
+
+    #[tokio::test]
+    async fn only_failures_that_may_go_away_get_a_retry_time() {
+        let ((file, _folder), _) = crawl("failures", &["/gone", "/busy"], |path| match path {
+            "/busy" => BROKEN,
+            _ => NOT_FOUND,
+        })
+        .await;
+        let database = Database::open(&file.0).unwrap();
+        let mut failures = database.failures();
+        failures.sort();
+        assert!(failures[0].0.ends_with("/busy") && failures[0].2.is_some());
+        assert!(failures[1].0.ends_with("/gone") && failures[1].2.is_none());
+    }
+
+    #[test]
+    fn same_key_is_first_in_first_out() {
+        let url = Url::parse("http://a.com").unwrap();
+        let item = |key, order| ScoredUrl { key, order, url: url.clone() };
+        let mut heap = BinaryHeap::from([item(0.0, 1), item(0.0, 0), item(1.0, 2)]);
+        let orders: Vec<_> = std::iter::from_fn(|| heap.pop()).map(|i| i.order).collect();
+        assert_eq!(orders, [2, 0, 1]);
+    }
+}

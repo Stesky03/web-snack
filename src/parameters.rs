@@ -1,0 +1,87 @@
+//! `.json` parameters.
+
+use std::{error::Error, fs};
+
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Parameters {
+    pub user_agent: String,
+    /// Minimum delay between two requests to a domain.
+    pub default_delay_ms: u64,
+    /// Delay before asking again for an unavailable robots.txt.
+    pub unavailable_delay_ms: u64,
+    /// A host is dropped after this many unavailable answers in a row.
+    pub max_robots_tries: u32,
+    pub timeout_ms: u64,
+    pub max_body_bytes: u64,
+    /// Delay after the first failure of a page. Doubles at each failure.
+    pub retry_delay_ms: u64,
+    /// A page is given up after this many failures.
+    pub max_failures: u32,
+    pub weights: Weights,
+}
+
+/// Weights of the score terms, see `SCORE.md`. Only `aging` is used so far.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Weights {
+    pub delay: f64,
+    pub path_length: f64,
+    /// Multiplier on the waiting time of a URL.
+    pub aging: f64,
+    pub serve_time: f64,
+    pub errors: f64,
+    pub content_size: f64,
+}
+
+pub fn load(path: &str) -> Result<Parameters, Box<dyn Error>> {
+    let parameters: Parameters = serde_json::from_str(&fs::read_to_string(path)?)?;
+    if parameters.user_agent.is_empty() {
+        return Err("user_agent is empty".into());
+    }
+    if parameters.timeout_ms == 0 || parameters.max_body_bytes == 0 {
+        return Err("timeout_ms and max_body_bytes must not be 0".into());
+    }
+    if parameters.max_robots_tries == 0 {
+        return Err("max_robots_tries must not be 0".into());
+    }
+    if parameters.weights.aging < 0.0 {
+        return Err("aging must not be negative".into());
+    }
+    Ok(parameters)
+}
+
+/// Domains never to crawl, from a `.json` list of lowercase names.
+pub fn load_blacklist(path: &str) -> Result<Vec<String>, Box<dyn Error>> {
+    Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    /// Small values for the tests of other files.
+    pub fn small() -> Parameters {
+        Parameters {
+            user_agent: "test".into(),
+            default_delay_ms: 50,
+            unavailable_delay_ms: 200,
+            max_robots_tries: 3,
+            timeout_ms: 500,
+            max_body_bytes: 10,
+            retry_delay_ms: 1000,
+            max_failures: 3,
+            weights: Weights {
+                aging: 1.0,
+                ..Weights::default()
+            },
+        }
+    }
+
+    #[test]
+    fn the_real_file_loads() {
+        load("parameters.json").unwrap();
+    }
+}

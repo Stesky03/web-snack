@@ -1,0 +1,112 @@
+//! Pages on disk, compressed: `<root>/<domain>/<hash of the URL>.html.zst`.
+
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+use url::Url;
+
+use crate::{
+    content::Content,
+    domain::{domain_name, hash},
+};
+
+const COMPRESSION_LEVEL: i32 = 3;
+
+pub struct Files {
+    root: PathBuf,
+}
+
+impl Files {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    /// Saves a page, replacing an older copy, and returns its path in the root.
+    pub fn save(&self, url: &Url, content: &Content) -> io::Result<PathBuf> {
+        // Without the dots a host like ".." cannot leave the root.
+        let domain = domain_name(url.host_str().unwrap_or_default()).trim_matches('.');
+        let path = Path::new(domain).join(format!("{:016x}.html.zst", hash(url.as_str())));
+
+        let data = zstd::encode_all(content.html.as_bytes(), COMPRESSION_LEVEL)?;
+        fs::create_dir_all(self.root.join(domain))?;
+        // A crash leaves the old copy or the new one, never half of it.
+        let target = self.root.join(&path);
+        let unfinished = target.with_extension("tmp");
+        fs::write(&unfinished, data)?;
+        fs::rename(unfinished, target)?;
+        Ok(path)
+    }
+
+    /// Reads back the text of a saved page.
+    pub fn load(&self, path: &Path) -> io::Result<Content> {
+        let data = zstd::decode_all(fs::File::open(self.root.join(path))?)?;
+        let html = String::from_utf8(data).map_err(io::Error::other)?;
+        Ok(Content { html })
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    /// A new folder, deleted at the end of the test.
+    pub struct TestFolder(pub PathBuf);
+
+    impl TestFolder {
+        pub fn new(name: &str) -> Self {
+            let name = format!("web-snack-{}-{name}", std::process::id());
+            Self(std::env::temp_dir().join(name))
+        }
+    }
+
+    impl Drop for TestFolder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn page(html: &str) -> Content {
+        Content { html: html.into() }
+    }
+
+    #[test]
+    fn save_and_load() {
+        let folder = TestFolder::new("save");
+        let files = Files::new(&folder.0);
+        let url = Url::parse("https://blog.a.co.uk/x?y=1").unwrap();
+        let text = "<p>perché</p>".repeat(1000);
+        let path = files.save(&url, &page(&text)).unwrap();
+        assert!(path.starts_with("a.co.uk") && path.to_str().unwrap().ends_with(".html.zst"));
+        assert_eq!(files.load(&path).unwrap().html, text);
+        assert!(fs::metadata(folder.0.join(&path)).unwrap().len() < 1000);
+
+        // Saving again replaces it and leaves nothing else behind.
+        assert_eq!(files.save(&url, &page("new")).unwrap(), path);
+        assert_eq!(files.load(&path).unwrap().html, "new");
+        assert_eq!(fs::read_dir(folder.0.join("a.co.uk")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn different_pages_have_different_files() {
+        let folder = TestFolder::new("different");
+        let files = Files::new(&folder.0);
+        let save = |url| files.save(&Url::parse(url).unwrap(), &page("x")).unwrap();
+        assert_ne!(save("http://a.com/1"), save("http://a.com/2"));
+        assert_ne!(save("http://x.a.com/"), save("http://y.a.com/"));
+    }
+
+    #[test]
+    fn files_stay_in_the_root() {
+        let folder = TestFolder::new("root");
+        let files = Files::new(folder.0.join("inside"));
+        for url in ["http://../x", "http://./x", "http://[::1]/x"] {
+            // Some of these may already be refused as URLs.
+            let Ok(url) = Url::parse(url) else { continue };
+            let path = files.save(&url, &page("x")).unwrap();
+            assert!(!path.to_str().unwrap().contains(".."));
+        }
+        assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 1);
+    }
+}
