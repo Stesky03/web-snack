@@ -12,6 +12,8 @@ use url::Url;
 use crate::robots::Robots;
 
 const TABLES: &str = include_str!("tables.sql");
+/// Separate, because it is made anew for every crawl.
+const WORKERS: &str = include_str!("workers.sql");
 
 /// Only for speed, and specific to SQLite, so not in `tables.sql`.
 const INDEXES: &str = "
@@ -35,6 +37,11 @@ impl Database {
         if !transaction.table_exists(None, "domains")? {
             transaction.execute_batch(TABLES)?;
         }
+        // A database made before bans had a reason gains the column.
+        if !transaction.column_exists(None, "subdomains", "ban_reason")? {
+            transaction
+                .execute_batch("ALTER TABLE subdomains ADD COLUMN ban_reason VARCHAR(1024)")?;
+        }
         transaction.execute_batch(INDEXES)?;
         transaction.commit()
     }
@@ -54,18 +61,19 @@ impl Database {
         let row = self
             .connection
             .query_row(
-                "SELECT robots, raw, delay_ms FROM subdomains
+                "SELECT robots, raw, delay_ms, ban_reason FROM subdomains
                  WHERE host = ?1 AND robots IS NOT NULL",
                 [host],
                 |row| {
                     let kind: String = row.get(0)?;
                     let raw: Option<String> = row.get(1)?;
                     let delay_ms: Option<i64> = row.get(2)?;
-                    Ok((kind, raw, delay_ms))
+                    let reason: Option<String> = row.get(3)?;
+                    Ok((kind, raw, delay_ms, reason))
                 },
             )
             .optional()?;
-        let Some((kind, raw, delay_ms)) = row else {
+        let Some((kind, raw, delay_ms, reason)) = row else {
             return Ok(None);
         };
         Ok(Some(match kind.as_str() {
@@ -77,7 +85,7 @@ impl Database {
             },
             "allow_all" => Robots::AllowAll,
             "disallow_all" => Robots::DisallowAll,
-            "banned" => Robots::Banned,
+            "banned" => Robots::Banned(reason.unwrap_or("unknown".into())),
             _ => Robots::Unavailable,
         }))
     }
@@ -89,20 +97,25 @@ impl Database {
             Robots::AllowAll => ("allow_all", None, None),
             Robots::DisallowAll => ("disallow_all", None, None),
             Robots::Unavailable => ("unavailable", None, None),
-            Robots::Banned => ("banned", None, None),
+            Robots::Banned(_) => ("banned", None, None),
+        };
+        let reason = match robots {
+            Robots::Banned(reason) => Some(reason),
+            _ => None,
         };
         let transaction = self.write()?;
         add_host(&transaction, host)?;
         transaction.execute(
             "UPDATE subdomains SET robots = ?2, raw = ?3, delay_ms = ?4,
-             robots_fetched_at = ?5, banned = ?6 WHERE host = ?1",
+             robots_fetched_at = ?5, banned = ?6, ban_reason = ?7 WHERE host = ?1",
             params![
                 host,
                 kind,
                 raw,
                 delay.map(millis),
                 timestamp(fetched_at),
-                *robots == Robots::Banned
+                reason.is_some(),
+                reason
             ],
         )?;
         transaction.execute("DELETE FROM rules WHERE host = ?1", [host])?;
@@ -119,9 +132,74 @@ impl Database {
         transaction.commit()
     }
 
+    /// Call once when a crawl starts, before any worker.
+    pub fn reset_workers(&mut self, workers: usize) -> Result<()> {
+        let transaction = self.write()?;
+        transaction.execute_batch("DROP TABLE IF EXISTS workers")?;
+        transaction.execute_batch(WORKERS)?;
+        for id in 0..workers {
+            transaction.execute("INSERT INTO workers (id) VALUES (?1)", [id as i64])?;
+        }
+        transaction.commit()
+    }
+
+    /// A worker has run out of work. Call before it looks for more.
+    pub fn worker_finished(&mut self, id: usize) -> Result<()> {
+        self.connection.execute(
+            "UPDATE workers SET finished = finished + 1 WHERE id = ?1",
+            [id as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Times that any worker ran out of work. Read before looking for work.
+    pub fn times_finished(&self) -> Result<i64> {
+        self.connection
+            .query_row("SELECT COALESCE(SUM(finished), 0) FROM workers", [], |row| row.get(0))
+    }
+
+    /// A worker found nothing to do, having read `seen` before looking;
+    /// `None` when it has found work.
+    pub fn worker_saw(&mut self, id: usize, seen: Option<i64>) -> Result<()> {
+        self.connection.execute(
+            "UPDATE workers SET seen = ?2 WHERE id = ?1 AND seen IS NOT ?2",
+            params![id as i64, seen],
+        )?;
+        Ok(())
+    }
+
+    /// Counts bytes added to the files folder.
+    pub fn add_files_bytes(&mut self, worker: usize, bytes: u64) -> Result<()> {
+        self.connection.execute(
+            "UPDATE workers SET files_bytes = files_bytes + ?2 WHERE id = ?1",
+            [worker as i64, bytes as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Size of the files folder, as counted by all workers.
+    pub fn files_bytes(&self) -> Result<u64> {
+        let sql = "SELECT COALESCE(SUM(files_bytes), 0) FROM workers";
+        let bytes: i64 = self.connection.query_row(sql, [], |row| row.get(0))?;
+        Ok(bytes as u64)
+    }
+
+    /// Whether no worker has anything left to do.
+    pub fn crawl_is_over(&self) -> Result<bool> {
+        self.connection.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM workers WHERE seen IS NULL
+                 OR seen <> (SELECT SUM(finished) FROM workers))",
+            [],
+            |row| row.get(0),
+        )
+    }
+
     /// Records found links of any domain; known ones are left unchanged.
     /// Links without a host are dropped.
     pub fn add_links(&mut self, links: &[Url]) -> Result<()> {
+        if links.is_empty() {
+            return Ok(());
+        }
         let transaction = self.write()?;
         for url in links {
             let Some(host) = url.host_str() else { continue };
@@ -255,6 +333,9 @@ impl Database {
 
     /// Marks pages as never to be downloaded.
     pub fn drop_pages(&mut self, urls: &[Url]) -> Result<()> {
+        if urls.is_empty() {
+            return Ok(());
+        }
         let transaction = self.write()?;
         for url in urls {
             transaction.execute(
@@ -267,6 +348,9 @@ impl Database {
 
     /// Counts URLs taken by the Link-Generator, on their domains.
     pub fn add_pending(&mut self, urls: &[Url]) -> Result<()> {
+        if urls.is_empty() {
+            return Ok(());
+        }
         let transaction = self.write()?;
         for url in urls {
             transaction.execute(
@@ -377,6 +461,7 @@ pub mod tests {
             let name = format!("web-snack-{}-{name}.db", std::process::id());
             let path = std::env::temp_dir().join(name).to_str().unwrap().to_owned();
             Database::create(&path).unwrap();
+            Database::open(&path).unwrap().reset_workers(1).unwrap();
             Self(path)
         }
     }
@@ -462,7 +547,7 @@ pub mod tests {
             Robots::AllowAll,
             Robots::DisallowAll,
             Robots::Unavailable,
-            Robots::Banned,
+            Robots::Banned("test".into()),
         ] {
             let mut database = Database::open(&file.0).unwrap();
             database.insert("www.a.com", &robots, SystemTime::now()).unwrap();
@@ -480,7 +565,7 @@ pub mod tests {
         database.insert("a.com", &found(), time).unwrap();
         database.insert("a.com", &found(), time).unwrap();
         assert_eq!(count(&database, "rules"), 3);
-        database.insert("a.com", &Robots::Banned, time).unwrap();
+        database.insert("a.com", &Robots::Banned("test".into()), time).unwrap();
         assert_eq!(count(&database, "rules"), 0);
         let row: (i64, bool) = database
             .connection
@@ -592,6 +677,49 @@ pub mod tests {
         database.reset_pending().unwrap();
         database.remove_pending(&url).unwrap();
         assert_eq!(database.pending("a.com"), 0);
+    }
+
+    #[test]
+    fn crawl_is_over_when_everybody_looked_after_the_last_work() {
+        let file = TestFile::new("over");
+        let mut database = Database::open(&file.0).unwrap();
+        database.reset_workers(2).unwrap();
+        let look = |database: &mut Database, id| {
+            let seen = database.times_finished().unwrap();
+            database.worker_saw(id, Some(seen)).unwrap();
+        };
+        assert!(!database.crawl_is_over().unwrap());
+        // Worker 0 looks while worker 1 still works.
+        database.worker_finished(0).unwrap();
+        look(&mut database, 0);
+        assert!(!database.crawl_is_over().unwrap());
+        // Worker 1 may have left work for worker 0, which must look again.
+        database.worker_finished(1).unwrap();
+        look(&mut database, 1);
+        assert!(!database.crawl_is_over().unwrap());
+        look(&mut database, 0);
+        assert!(database.crawl_is_over().unwrap());
+        // Work was found after all.
+        database.worker_saw(0, None).unwrap();
+        assert!(!database.crawl_is_over().unwrap());
+    }
+
+    #[test]
+    fn old_database_gains_the_ban_reason() {
+        let file = TestFile::new("old");
+        let mut database = Database::open(&file.0).unwrap();
+        let banned = Robots::Banned("too large".into());
+        database.insert("a.com", &banned, SystemTime::now()).unwrap();
+        let drop = "ALTER TABLE subdomains DROP COLUMN ban_reason";
+        database.connection.execute_batch(drop).unwrap();
+
+        Database::create(&file.0).unwrap();
+        Database::create(&file.0).unwrap();
+        let mut database = Database::open(&file.0).unwrap();
+        let unknown = Robots::Banned("unknown".into());
+        assert_eq!(database.get("a.com").unwrap(), Some(unknown));
+        database.insert("a.com", &banned, SystemTime::now()).unwrap();
+        assert_eq!(database.get("a.com").unwrap(), Some(banned));
     }
 
     #[test]

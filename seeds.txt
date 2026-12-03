@@ -1,3 +1,4 @@
 # One URL per line.
-https://example.com/
-https://www.ycombinator.com/
+https://news.ycombinator.com/
+https://github.com/topics/awesome
+https://detailed.com/50/

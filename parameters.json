@@ -8,6 +8,7 @@
   "max_robots_tries": 3,
   "timeout_ms": 10000,
   "max_body_bytes": 2000000,
+  "max_files_bytes": 100000000000,
   "retry_delay_ms": 600000,
   "max_failures": 5,
   "weights": {

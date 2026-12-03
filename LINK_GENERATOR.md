@@ -6,8 +6,6 @@ File: `src/link_generator.rs`. One instance per worker thread.
 
 Implemented and unit-tested: cleaning, saving, filtering, batches, `Allow` entries, retries, robots.txt expiry and the blacklist.
 
-Not implemented: choosing only the domains of one worker (there is one worker so far).
-
 ## Role
 
 All link filtering lives here. The Link-Generator cleans every link before it is saved, and decides which saved URLs reach the Scheduler.
@@ -18,12 +16,14 @@ Parser, redirects, Allow, seeds ──record──> database ──next_batch─
                                                     done(url) <────────┘
 ```
 
+Worker `i` of `N` takes only from domains where `hash(domain) % N == i`. `record` saves links to any domain.
+
 The Scheduler owns it and calls it on the same thread, passing its database.
 
 ## Interface
 
 ```rust
-fn new(blacklist: Vec<String>, tracking: Vec<String>, parameters: &Parameters) -> LinkGenerator
+fn new(blacklist: Vec<String>, tracking: Vec<String>, parameters: &Parameters, worker: usize, workers: usize) -> LinkGenerator
 fn record(&self, database: &mut Database, links: &[Url]) -> rusqlite::Result<()>
 fn next_batch(&mut self, database: &mut Database) -> rusqlite::Result<Vec<Url>>
 fn done(&mut self, database: &mut Database, url: &Url) -> rusqlite::Result<()>
@@ -55,9 +55,9 @@ The Scheduler calls it at each step of its loop. It fills the queue and takes no
 
 | Limit | Setting | Value |
 |---|---|---|
-| URLs queued or being downloaded | `downloads` × 10 | 640 |
+| URLs queued or being downloaded, all workers | `downloads` × 10 | 640 |
 | of one domain, subdomains included | `max_pending_per_domain` | 10 |
-| robots.txt addresses | half of the queue | 320 |
+| robots.txt addresses, all workers | half of the queue | 320 |
 
 A saved page is **waiting** if it was never downloaded, or if it failed and its retry time has passed.
 
@@ -166,5 +166,4 @@ A stored robots.txt expires after `robots_max_age_ms` (24 hours). It is requeste
 
 ## Open
 
-- One worker only: nothing selects the domains where `hash(domain) % N == i`.
 - Trap defences: depth limits and caps on the pages of a site.

@@ -1,3 +1,20 @@
+# Build output
 /target
+
+# Crawl data
 /crawl.db*
 /files
+
+# Editors and desktop
+.directory
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+
+# Local settings and secrets
+.claude/
+.mcp.json
+.env
+.env.*

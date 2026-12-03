@@ -22,7 +22,8 @@ CREATE TABLE subdomains (
     raw CLOB,
     delay_ms BIGINT,
     robots_fetched_at BIGINT,
-    banned BOOLEAN DEFAULT FALSE NOT NULL
+    banned BOOLEAN DEFAULT FALSE NOT NULL,
+    ban_reason VARCHAR(1024)
 );
 
 -- One row per Allow (true) or Disallow (false) entry.

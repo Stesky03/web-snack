@@ -23,6 +23,9 @@ use crate::{
     robots::{self, Robots},
 };
 
+/// How often a worker looks for links found by the others.
+const POLL: Duration = Duration::from_millis(500);
+
 /// The score terms of a URL, see `SCORE.md`. Only `enqueued` is filled and
 /// used so far, so the order is first in, first out.
 #[derive(Debug, Default)]
@@ -130,16 +133,36 @@ impl Scheduler {
         self.added += 1;
     }
 
-    /// Saves hand-written seeds: they take the same way as any link.
-    pub fn add_seeds(&mut self, seeds: &[Url]) -> rusqlite::Result<()> {
-        self.links.record(&mut self.database, seeds)
-    }
-
-    /// Works until no URL is queued and the Link-Generator has none to give.
-    /// Retries that are not due yet wait for the next run.
+    /// Works until no worker has anything left to do, or the files folder is
+    /// full. Retries that are not due yet wait for the next run.
     pub async fn run(&mut self) -> Result<(), Box<dyn Error>> {
+        let worker = self.links.worker;
+        let mut working = true;
         loop {
+            if self.database.files_bytes()? >= self.parameters.max_files_bytes {
+                return self.finish_requests().await;
+            }
+            let idle = self.requests.is_empty() && self.heap.is_empty();
+            if idle && working {
+                working = false;
+                self.database.worker_finished(worker)?;
+            }
+            let seen = self.database.times_finished()?;
             self.refill()?;
+            if self.requests.is_empty() && self.heap.is_empty() {
+                self.database.worker_saw(worker, Some(seen))?;
+                if self.database.crawl_is_over()? {
+                    return Ok(());
+                }
+                // The others may still find links for this worker.
+                tokio::time::sleep(POLL).await;
+                continue;
+            }
+            if !working {
+                working = true;
+                self.database.worker_saw(worker, None)?;
+            }
+
             // A URL that needs no request makes room for another one.
             let mut made_room = false;
             while self.requests.len() < self.parameters.downloads
@@ -150,21 +173,29 @@ impl Scheduler {
             if made_room {
                 continue;
             }
-            if self.requests.is_empty() && self.heap.is_empty() {
-                return Ok(());
-            }
 
-            // Wait for the first of: a download that ends, a site that is ready.
+            // Wait for the first of: a download that ends, a site that is
+            // ready, the time to look for links found by other workers.
             let free = self.requests.len() < self.parameters.downloads;
-            let wait = self.shortest_wait().filter(|_| free);
+            let wait = self.shortest_wait().unwrap_or(POLL).min(POLL);
             tokio::select! {
                 Some(ended) = self.requests.join_next() => {
                     let (next, kind, outcome) = ended?;
                     self.finish(next, kind, outcome).await?;
                 }
-                _ = tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some() => {}
+                _ = tokio::time::sleep(wait), if free => {}
             }
         }
+    }
+
+    /// Stores the downloads in progress and starts no others.
+    async fn finish_requests(&mut self) -> Result<(), Box<dyn Error>> {
+        println!("worker {}: the files folder is full, stopping", self.links.worker);
+        while let Some(ended) = self.requests.join_next().await {
+            let (next, kind, outcome) = ended?;
+            self.finish(next, kind, outcome).await?;
+        }
+        Ok(())
     }
 
     /// Asks the Link-Generator to fill the queue.
@@ -212,7 +243,7 @@ impl Scheduler {
     fn start_request(&mut self, next: ScoredUrl) -> Result<bool, Box<dyn Error>> {
         let host = next.url.host_str().unwrap_or_default();
         let robots = self.database.get(host)?;
-        let forbidden = matches!(robots, Some(Robots::DisallowAll | Robots::Banned));
+        let forbidden = matches!(robots, Some(Robots::DisallowAll | Robots::Banned(_)));
         if self.gave_up(host) {
             self.links.give_up(&mut self.database, &next.url)?;
             return Ok(false);
@@ -311,7 +342,8 @@ impl Scheduler {
             // The Analyzer is not written yet.
             Outcome::Ok(content, _) => {
                 // The file first: a row must never point at nothing.
-                let path = self.files.save(url, &content)?;
+                let (path, grown) = self.files.save(url, &content)?;
+                self.database.add_files_bytes(self.links.worker, grown)?;
                 let page = url.clone();
                 let parsing = tokio::task::spawn_blocking(move || parser::parse(&content, &page));
                 self.links.record(&mut self.database, &parsing.await?)?;
@@ -414,9 +446,13 @@ mod tests {
         ((file, folder), requests.try_iter().collect())
     }
 
+    fn seed(scheduler: &mut Scheduler, seeds: &[Url]) -> rusqlite::Result<()> {
+        scheduler.links.record(&mut scheduler.database, seeds)
+    }
+
     /// No test may reach a real site: the one that is linked is blacklisted.
     fn generator() -> LinkGenerator {
-        LinkGenerator::new(vec!["c.com".into()], vec!["utm_*".into()], &small())
+        LinkGenerator::new(vec!["c.com".into()], vec!["utm_*".into()], &small(), 0, 1)
     }
 
     fn paths(requests: &[(String, Instant)]) -> Vec<&str> {
@@ -471,7 +507,7 @@ mod tests {
         parameters.max_body_bytes = 1000;
         let database = Database::open(&file.0).unwrap();
         let mut scheduler = Scheduler::new(parameters, database, Files::new(&folder.0), generator()).unwrap();
-        scheduler.add_seeds(&[Url::parse(&format!("{base}/a#top")).unwrap()]).unwrap();
+        seed(&mut scheduler, &[Url::parse(&format!("{base}/a#top")).unwrap()]).unwrap();
         scheduler.run().await.unwrap();
 
         // One robots.txt, then every permitted page once, until none is left.
@@ -552,7 +588,7 @@ mod tests {
         let (base, requests) = server(|_| BROKEN);
         let database = Database::open(&file.0).unwrap();
         let mut scheduler = Scheduler::new(small(), database, Files::new(&folder.0), generator()).unwrap();
-        scheduler.add_seeds(&[Url::parse(&base).unwrap()]).unwrap();
+        seed(&mut scheduler, &[Url::parse(&base).unwrap()]).unwrap();
         scheduler.run().await.unwrap();
         let requests: Vec<_> = requests.try_iter().collect();
         assert_eq!(paths(&requests), ["/robots.txt"; 3]);
@@ -596,10 +632,10 @@ mod tests {
         }
         let mut parameters = small();
         parameters.downloads = downloads;
-        let links = LinkGenerator::new(vec![], vec![], &parameters);
+        let links = LinkGenerator::new(vec![], vec![], &parameters, 0, 1);
         let database = Database::open(&file.0).unwrap();
         let mut scheduler = Scheduler::new(parameters, database, Files::new(&folder.0), links).unwrap();
-        scheduler.add_seeds(&seeds).unwrap();
+        seed(&mut scheduler, &seeds).unwrap();
         scheduler.run().await.unwrap();
         let database = Database::open(&file.0).unwrap();
         assert_eq!(database.saved().len(), hosts * 2);
@@ -608,6 +644,103 @@ mod tests {
         }
         let c = counts.lock().unwrap();
         (c.1, c.2)
+    }
+
+    /// Each host links only to the next one, so workers depend on each other.
+    #[test]
+    fn workers_hand_links_to_each_other_and_stop_together() {
+        const HOSTS: usize = 6;
+        const WORKERS: usize = 4;
+        let file = TestFile::new("workers-run");
+        let folder = TestFolder::new("workers-run");
+        let listeners: Vec<_> = (0..HOSTS)
+            .map(|i| TcpListener::bind(format!("127.0.0.{}:0", i + 1)).unwrap())
+            .collect();
+        let bases: Vec<_> = listeners
+            .iter()
+            .map(|listener| format!("http://{}/", listener.local_addr().unwrap()))
+            .collect();
+        let (sender, requests) = mpsc::channel();
+        for (i, listener) in listeners.into_iter().enumerate() {
+            let next = bases.get(i + 1).cloned().unwrap_or_default();
+            let sender = sender.clone();
+            thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    let mut buffer = [0; 2048];
+                    let n = stream.read(&mut buffer).unwrap();
+                    let robots = String::from_utf8_lossy(&buffer[..n]).contains("/robots.txt");
+                    let page = PAGE.replace("hi", &format!("<a href='{next}'>x</a>"));
+                    let reply = if robots { NOT_FOUND } else { &page };
+                    let _ = stream.write_all(reply.as_bytes());
+                    let _ = sender.send(());
+                }
+            });
+        }
+
+        let mut database = Database::open(&file.0).unwrap();
+        database.reset_workers(WORKERS).unwrap();
+        database.add_links(&[Url::parse(&bases[0]).unwrap()]).unwrap();
+        let workers: Vec<_> = (0..WORKERS)
+            .map(|worker| {
+                let (file, folder) = (file.0.clone(), folder.0.clone());
+                thread::spawn(move || {
+                    let mut parameters = small();
+                    parameters.max_body_bytes = 1000;
+                    let links = LinkGenerator::new(vec![], vec![], &parameters, worker, WORKERS);
+                    let database = Database::open(&file).unwrap();
+                    let files = Files::new(folder);
+                    let mut scheduler = Scheduler::new(parameters, database, files, links).unwrap();
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    runtime.block_on(scheduler.run()).unwrap();
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(database.saved().len(), HOSTS);
+        // One robots.txt and one page for each host: nothing done twice.
+        assert_eq!(requests.try_iter().count(), HOSTS * 2);
+    }
+
+    #[tokio::test]
+    async fn crawl_stops_when_the_files_folder_is_full() {
+        let file = TestFile::new("full");
+        let folder = TestFolder::new("full");
+        let (base, requests) = server(|path| match path {
+            "/robots.txt" => NOT_FOUND,
+            _ => PAGE, // 2 bytes
+        });
+        let mut parameters = small();
+        parameters.max_files_bytes = 5;
+        for pass in 0..2 {
+            let mut database = Database::open(&file.0).unwrap();
+            database.reset_workers(1).unwrap();
+            let files = Files::new(&folder.0);
+            database.add_files_bytes(0, files.size().unwrap()).unwrap();
+            let mut scheduler =
+                Scheduler::new(parameters.clone(), database, files, generator()).unwrap();
+            let urls = ["a", "b", "c", "d", "e"].map(|p| Url::parse(&format!("{base}/{p}")).unwrap());
+            seed(&mut scheduler, &urls).unwrap();
+            scheduler.run().await.unwrap();
+            // Full after the third page; a new run starts full.
+            let expected: &[&str] = match pass {
+                0 => &["/robots.txt", "/a", "/b", "/c"],
+                _ => &[],
+            };
+            assert_eq!(paths(&requests.try_iter().collect::<Vec<_>>()), expected);
+        }
+        // A higher limit goes on where it stopped.
+        parameters.max_files_bytes = 1000;
+        let database = Database::open(&file.0).unwrap();
+        let files = Files::new(&folder.0);
+        let mut scheduler = Scheduler::new(parameters, database, files, generator()).unwrap();
+        scheduler.run().await.unwrap();
+        assert_eq!(paths(&requests.try_iter().collect::<Vec<_>>()), ["/d", "/e"]);
     }
 
     #[tokio::test]

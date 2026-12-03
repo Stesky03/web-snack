@@ -8,7 +8,8 @@ use serde::Deserialize;
 #[serde(deny_unknown_fields)]
 pub struct Parameters {
     pub user_agent: String,
-    /// Downloads at once. The queue holds 10 times as many URLs.
+    /// Downloads at once, of all workers together. The queues hold 10 times
+    /// as many URLs.
     pub downloads: usize,
     /// URLs of one domain queued or being downloaded.
     pub max_pending_per_domain: usize,
@@ -22,6 +23,8 @@ pub struct Parameters {
     pub max_robots_tries: u32,
     pub timeout_ms: u64,
     pub max_body_bytes: u64,
+    /// The crawl stops when the files folder reaches this size.
+    pub max_files_bytes: u64,
     /// Delay after the first failure of a page. Doubles at each failure.
     pub retry_delay_ms: u64,
     /// A page is given up after this many failures.
@@ -30,6 +33,16 @@ pub struct Parameters {
 }
 
 impl Parameters {
+    /// The same parameters with the share of `downloads` of one worker.
+    pub fn for_worker(&self, worker: usize, workers: usize) -> Self {
+        let extra = usize::from(worker < self.downloads % workers);
+        let downloads = (self.downloads / workers + extra).max(1);
+        Self {
+            downloads,
+            ..self.clone()
+        }
+    }
+
     /// Most URLs the Scheduler holds, queued or being downloaded.
     pub fn queue_limit(&self) -> usize {
         self.downloads * 10
@@ -53,6 +66,9 @@ pub fn load(path: &str) -> Result<Parameters, Box<dyn Error>> {
     let parameters: Parameters = serde_json::from_str(&fs::read_to_string(path)?)?;
     if parameters.user_agent.is_empty() {
         return Err("user_agent is empty".into());
+    }
+    if parameters.max_files_bytes == 0 {
+        return Err("max_files_bytes must not be 0".into());
     }
     if parameters.timeout_ms == 0 || parameters.max_body_bytes == 0 {
         return Err("timeout_ms and max_body_bytes must not be 0".into());
@@ -93,6 +109,7 @@ pub mod tests {
             max_robots_tries: 3,
             timeout_ms: 500,
             max_body_bytes: 10,
+            max_files_bytes: 1_000_000,
             retry_delay_ms: 1000,
             max_failures: 3,
             weights: Weights {
@@ -100,6 +117,16 @@ pub mod tests {
                 ..Weights::default()
             },
         }
+    }
+
+    #[test]
+    fn downloads_are_shared() {
+        let mut parameters = small();
+        parameters.downloads = 10;
+        let share = |n| (0..n).map(|i| parameters.for_worker(i, n).downloads).collect::<Vec<_>>();
+        assert_eq!(share(4), [3, 3, 2, 2]);
+        assert_eq!(share(1), [10]);
+        assert_eq!(share(12), [1; 12]);
     }
 
     #[test]

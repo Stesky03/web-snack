@@ -20,16 +20,21 @@ pub enum Robots {
     /// Try again later.
     Unavailable,
     /// 2xx with a wrong or missing type, or an oversized body; permanent redirect to another site.
-    Banned,
+    /// Holds the reason, for people to read.
+    Banned(String),
 }
 
 /// Interprets the outcome of a `Kind::Robots` request.
 pub fn from_outcome(outcome: Outcome, user_agent: &str) -> Robots {
     match outcome {
         Outcome::Ok(content, _) => parse(content.html, user_agent),
-        Outcome::RequestFailure(_, Reason::WrongType | Reason::TooLarge) => Robots::Banned,
+        Outcome::RequestFailure(metadata, Reason::WrongType) => {
+            let found = metadata.content_type.unwrap_or("none".into());
+            Robots::Banned(format!("wrong type: {found}"))
+        }
+        Outcome::RequestFailure(_, Reason::TooLarge) => Robots::Banned("too large".into()),
         Outcome::RequestFailure(metadata, Reason::Status) => match metadata.status {
-            301 | 308 => Robots::Banned,
+            301 | 308 => Robots::Banned(format!("redirect: {}", metadata.final_url)),
             401 | 403 => Robots::DisallowAll,
             429 => Robots::Unavailable,
             400..=499 => Robots::AllowAll,
@@ -225,15 +230,22 @@ mod tests {
         assert_eq!(status(404), Robots::AllowAll);
         assert_eq!(status(410), Robots::AllowAll);
         assert_eq!(status(429), Robots::Unavailable);
-        assert_eq!(status(301), Robots::Banned);
-        assert_eq!(status(308), Robots::Banned);
+        let redirect = Robots::Banned("redirect: http://a.com/robots.txt".into());
+        assert_eq!(status(301), redirect);
+        assert_eq!(status(308), redirect);
         for temporary in [302, 303, 307] {
             assert_eq!(status(temporary), Robots::Unavailable);
         }
         assert_eq!(status(503), Robots::Unavailable);
-        for reason in [Reason::WrongType, Reason::TooLarge] {
-            let outcome = Outcome::RequestFailure(metadata(200), reason);
-            assert_eq!(from_outcome(outcome, "w"), Robots::Banned);
+        let mut html = metadata(200);
+        html.content_type = Some("text/html".into());
+        for (metadata, reason, text) in [
+            (html, Reason::WrongType, "wrong type: text/html"),
+            (metadata(200), Reason::WrongType, "wrong type: none"),
+            (metadata(200), Reason::TooLarge, "too large"),
+        ] {
+            let outcome = Outcome::RequestFailure(metadata, reason);
+            assert_eq!(from_outcome(outcome, "w"), Robots::Banned(text.into()));
         }
         let url = Url::parse("http://a.com/").unwrap();
         let error = NetworkError { url, kind: NetworkKind::Timeout };

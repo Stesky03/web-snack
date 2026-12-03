@@ -9,12 +9,15 @@ use std::{
 use url::Url;
 
 use crate::{
-    domain::{Database, domain_name},
+    domain::{Database, domain_name, hash},
     parameters::Parameters,
     robots::Robots,
 };
 
 pub struct LinkGenerator {
+    /// This worker's number and how many there are.
+    pub worker: usize,
+    workers: usize,
     /// URLs queued or in flight.
     pending: HashSet<Url>,
     /// robots.txt addresses not to send again in this run.
@@ -32,8 +35,17 @@ pub struct LinkGenerator {
 }
 
 impl LinkGenerator {
-    pub fn new(blacklist: Vec<String>, tracking: Vec<String>, parameters: &Parameters) -> Self {
+    /// `parameters` are those of this worker, see `Parameters::for_worker`.
+    pub fn new(
+        blacklist: Vec<String>,
+        tracking: Vec<String>,
+        parameters: &Parameters,
+        worker: usize,
+        workers: usize,
+    ) -> Self {
         Self {
+            worker,
+            workers,
             pending: HashSet::new(),
             given_up: HashSet::new(),
             blacklist,
@@ -76,6 +88,9 @@ impl LinkGenerator {
         let robots_room = (self.queue_limit / 2).saturating_sub(robots_queued).min(room);
         if robots_room > 0 {
             database.hosts_needing_robots(now, fresh_after, |host, pending, page| {
+                if !self.owns(host) {
+                    return Ok(true);
+                }
                 let taken = taken.entry(domain_name(host).to_owned()).or_default();
                 let url = Url::parse(page).and_then(|page| page.join("/robots.txt"));
                 if let Ok(url) = url
@@ -93,6 +108,9 @@ impl LinkGenerator {
 
         if batch.len() < room {
             database.hosts_with_pages(now, fresh_after, |host, pending| {
+                if !self.owns(host) {
+                    return Ok(true);
+                }
                 let taken = taken.entry(domain_name(host).to_owned()).or_default();
                 if pending + *taken >= self.max_pending_per_domain {
                     return Ok(true);
@@ -134,6 +152,11 @@ impl LinkGenerator {
     pub fn give_up(&mut self, database: &mut Database, url: &Url) -> rusqlite::Result<()> {
         self.given_up.extend(url.join("/robots.txt").ok());
         self.done(database, url)
+    }
+
+    /// Whether the domain of `host` belongs to this worker.
+    fn owns(&self, host: &str) -> bool {
+        hash(domain_name(host)) % self.workers as u64 == self.worker as u64
     }
 
     fn blacklisted(&self, url: &Url) -> bool {
@@ -277,7 +300,7 @@ mod tests {
         let mut parameters = crate::parameters::tests::small();
         parameters.downloads = queue / 10;
         parameters.max_pending_per_domain = per_domain;
-        LinkGenerator::new(rules(&["wikipedia.org"]), rules(&["utm_*", "fbclid"]), &parameters)
+        LinkGenerator::new(rules(&["wikipedia.org"]), rules(&["utm_*", "fbclid"]), &parameters, 0, 1)
     }
 
     fn found(allow: &[&str], disallow: &[&str]) -> Robots {
@@ -419,6 +442,27 @@ mod tests {
     }
 
     #[test]
+    fn every_domain_has_one_worker() {
+        let (_file, mut database) = database("owners");
+        let hosts: Vec<_> = (0..30).map(|i| format!("www.site{i}.com")).collect();
+        for host in &hosts {
+            generator().record(&mut database, &pages(host, 1)).unwrap();
+        }
+        let parameters = crate::parameters::tests::small();
+        let mut sent = Vec::new();
+        for worker in 0..3 {
+            let mut generator = LinkGenerator::new(vec![], vec![], &parameters, worker, 3);
+            let batch = generator.next_batch(&mut database).unwrap();
+            assert!(!batch.is_empty() && batch.len() < 30);
+            sent.extend(batch.iter().map(|url| url.host_str().unwrap().to_owned()));
+        }
+        sent.sort();
+        let mut expected = hosts;
+        expected.sort();
+        assert_eq!(sent, expected);
+    }
+
+    #[test]
     fn given_up_robots_is_not_sent_again() {
         let (_file, mut database) = database("given-up");
         let mut generator = generator();
@@ -438,7 +482,7 @@ mod tests {
         database.insert("old.com", &Robots::AllowAll, now - DAY - DAY).unwrap();
         database.insert("down.com", &Robots::Unavailable, now).unwrap();
         database.insert("no.com", &Robots::DisallowAll, now).unwrap();
-        database.insert("ban.com", &Robots::Banned, now - DAY - DAY).unwrap();
+        database.insert("ban.com", &Robots::Banned("test".into()), now - DAY - DAY).unwrap();
         let mut sent = batch(&mut generator(), &mut database);
         sent.sort();
         assert_eq!(sent, ["http://down.com/robots.txt", "http://old.com/robots.txt"]);
